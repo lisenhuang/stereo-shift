@@ -226,7 +226,7 @@ final class VideoProcessor {
                                                                       quality: options.depthQuality)
             try Task.checkCancellation()
             if options.videoDepthSmoothing > 0, let previous = state.cachedDepth {
-                state.cachedDepth = Self.blendRawDepth(previous: previous, current: prediction, alpha: options.videoDepthSmoothing)
+                state.cachedDepth = blendRawDepth(previous: previous, current: prediction, alpha: options.videoDepthSmoothing)
             } else {
                 state.cachedDepth = prediction
             }
@@ -316,7 +316,7 @@ final class VideoProcessor {
         }
     }
 
-    static func blendRawDepth(previous: RawDepthMap, current: RawDepthMap, alpha: Float) -> RawDepthMap {
+    private func blendRawDepth(previous: RawDepthMap, current: RawDepthMap, alpha: Float) -> RawDepthMap {
         let prev = previous.depth
         let curr = current.depth
         let width = CVPixelBufferGetWidth(curr)

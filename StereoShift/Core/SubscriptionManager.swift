@@ -25,6 +25,7 @@ final class SubscriptionManager: ObservableObject {
 
     func enableDebugPaidAccessForSession() {
         isDebugPaidAccessEnabled = true
+        canUseWebShare = true
         recomputeVideoAccess()
     }
 #endif
@@ -179,11 +180,11 @@ final class SubscriptionManager: ObservableObject {
             renewalCheckDeadline = min(expiry, Date()).addingTimeInterval(renewalCheckWindow)
         }
         let recheckRemaining = renewalCheckDeadline?.timeIntervalSinceNow ?? 0
-        if remaining > 0 {
-            canUseWebShare = true
-        } else {
-            canUseWebShare = recheckRemaining > 0 ? nil : false
-        }
+        var shareAccess: Bool? = remaining > 0 ? true : (recheckRemaining > 0 ? nil : false)
+#if DEBUG
+        if isDebugPaidAccessEnabled { shareAccess = true }
+#endif
+        canUseWebShare = shareAccess
         let nextCheck = recheckRemaining > 0 ? min(2, recheckRemaining) : remaining
         if nextCheck > 0 && shareUntil != .distantFuture {
             webShareExpiryTask = Task { [weak self] in

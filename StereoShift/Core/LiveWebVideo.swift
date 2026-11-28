@@ -67,6 +67,20 @@ final class LiveWebEncoder: NSObject, AVAssetWriterDelegate {
         VideoProcessor.processingSize(for: orientedSize, maxDimension: 1280, maxShortDimension: 720)
     }
 
+    static func compositionOutput(track: AVAssetTrack, duration: CMTime, frameRate: Double,
+                                  renderSize: CGSize, transform: CGAffineTransform) -> AVAssetReaderVideoCompositionOutput {
+        // Metal needs IOSurface-backed decoder frames to use the full stereo renderer.
+        let output = AVAssetReaderVideoCompositionOutput(videoTracks: [track], videoSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferMetalCompatibilityKey as String: true
+        ])
+        output.videoComposition = VideoProcessor.videoComposition(track: track, duration: duration,
+            frameRate: frameRate, renderSize: renderSize, transform: transform)
+        output.alwaysCopiesSampleData = false
+        return output
+    }
+
     private func encode(_ source: LiveWebVideo, from startSeconds: Double) async throws {
         let asset = source.asset
         guard let track = try await asset.loadTracks(withMediaType: .video).first else {
@@ -97,13 +111,8 @@ final class LiveWebEncoder: NSObject, AVAssetWriterDelegate {
             let renderSize = CGSize(width: packed ? size.width * 2 : size.width, height: size.height)
             let upright = transform.concatenating(.init(translationX: -bounds.minX, y: -bounds.minY))
             let scaled = upright.concatenating(.init(scaleX: renderSize.width / bounds.width, y: renderSize.height / bounds.height))
-            let output = AVAssetReaderVideoCompositionOutput(videoTracks: [track], videoSettings: [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
-            ])
-            output.videoComposition = VideoProcessor.videoComposition(track: track, duration: duration,
-                frameRate: frameRate, renderSize: renderSize, transform: scaled)
-            output.alwaysCopiesSampleData = false
-            videoOutput = output
+            videoOutput = Self.compositionOutput(track: track, duration: duration, frameRate: frameRate,
+                                                 renderSize: renderSize, transform: scaled)
         }
         guard reader.canAdd(videoOutput) else { throw StereoPipelineError.readerSetupFailed }
         reader.add(videoOutput)
@@ -158,10 +167,9 @@ final class LiveWebEncoder: NSObject, AVAssetWriterDelegate {
         writer.startSession(atSourceTime: .zero)
 
         // The depth model can be shared with the phone UI. Each viewer gets its own renderer and temporal history.
-        let renderer = StereoRenderer(depthEstimator: source.depthEstimator)
-        let temporal = StereoRenderer.VideoTemporalSession()
-        let depth = LiveVideoDepth(estimator: source.depthEstimator, options: source.options)
-        defer { Task { await depth.cancel() } }
+        let processor = VideoProcessor(depthEstimator: source.depthEstimator,
+                                       renderer: StereoRenderer(depthEstimator: source.depthEstimator))
+        let frameState = VideoProcessor.FrameState()
         let clock = ContinuousClock()
         let start = clock.now
         var nextSpatialTime = startSeconds
@@ -202,10 +210,9 @@ final class LiveWebEncoder: NSObject, AVAssetWriterDelegate {
                         sbs = pixels
                     case .mono:
                         guard let pixels = CMSampleBufferGetImageBuffer(sample) else { throw StereoPipelineError.mediaDecodingFailed }
-                        let map = try await depth.map(for: pixels)
-                        let stereo = try renderer.makeLiveVideoFrame(from: pixels, rawDepth: map, strength: source.strength,
-                                                                    options: source.options, session: temporal)
-                        sbs = try StereoFocusDots.addingIfEnabled(to: stereo, enabled: source.options.focusDotsEnabled)
+                        // Match the regular video preview, including its depth cadence and occlusion handling.
+                        sbs = try await processor.renderFrame(pixels, strength: source.strength,
+                                                              options: source.options, state: frameState)
                     }
                     let inputDuration = CMSampleBufferGetDuration(sample)
                     let step = inputDuration.isNumeric && inputDuration > .zero
@@ -276,43 +283,4 @@ final class LiveWebEncoder: NSObject, AVAssetWriterDelegate {
         }
         return sample
     }
-}
-
-// Keep one depth prediction in flight. Each new colour frame can use the latest map
-// while the model works, without building an inference backlog or freezing motion.
-private actor LiveVideoDepth {
-    let estimator: DepthEstimator
-    let options: Stereo3DOptions
-    private var latest: RawDepthMap?
-    private var refresh: Task<Void, Never>?
-    private var frameIndex = 0
-
-    init(estimator: DepthEstimator, options: Stereo3DOptions) {
-        self.estimator = estimator
-        self.options = options
-    }
-
-    func map(for frame: CVPixelBuffer) async throws -> RawDepthMap {
-        defer { frameIndex += 1 }
-        guard let latest else {
-            let first = try await estimator.predictRawDepth(pixelBuffer: frame, model: options.depthModel, quality: options.depthQuality)
-            try Task.checkCancellation()
-            self.latest = first
-            return first
-        }
-        if refresh == nil && frameIndex.isMultiple(of: options.videoDepthCadence.rawValue) {
-            refresh = Task {
-                defer { refresh = nil }
-                if let prediction = try? await estimator.predictRawDepth(pixelBuffer: frame, model: options.depthModel, quality: options.depthQuality),
-                   !Task.isCancelled {
-                    self.latest = options.videoDepthSmoothing > 0
-                        ? VideoProcessor.blendRawDepth(previous: latest, current: prediction, alpha: options.videoDepthSmoothing)
-                        : prediction
-                }
-            }
-        }
-        return latest
-    }
-
-    func cancel() { refresh?.cancel() }
 }

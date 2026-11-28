@@ -30,9 +30,10 @@ struct DebugPaidAccessTests {
         manager.enableDebugPaidAccessForSession()
         #expect(manager.canAccessVideo)
         #expect(manager.isDebugPaidAccessEnabled)
-        #expect(manager.canUseWebShare != true)
+        #expect(manager.canUseWebShare == true)
         await manager.refreshEntitlements()
         #expect(manager.canAccessVideo)
+        #expect(manager.canUseWebShare == true)
         #expect(!manager.isSubscribed)
         #expect(!defaults.bool(forKey: "cached_video_subscription_state"))
         #expect(!defaults.bool(forKey: "has_ever_subscribed_to_video"))
@@ -41,6 +42,7 @@ struct DebugPaidAccessTests {
         await freshManager.refreshEntitlements()
         #expect(!freshManager.isDebugPaidAccessEnabled)
         #expect(!freshManager.canAccessVideo)
+        #expect(freshManager.canUseWebShare == false)
     }
 }
 #endif

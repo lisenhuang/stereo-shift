@@ -17,48 +17,28 @@ final class LiveWebVideoTests: XCTestCase {
         }
     }
 
-    func testLiveStereoUsesCurrentColourAndOppositeEyeOffsetsWithReusedDepth() throws {
-        let width = 240, height = 80
-        let depth = try PixelBufferUtilities.makePixelBuffer(width: width, height: height,
-                                                           pixelFormat: kCVPixelFormatType_OneComponent16Half)
-        CVPixelBufferLockBaseAddress(depth, [])
-        let depthBase = try XCTUnwrap(CVPixelBufferGetBaseAddress(depth))
-        for y in 0..<height {
-            let row = depthBase.advanced(by: y * CVPixelBufferGetBytesPerRow(depth)).assumingMemoryBound(to: UInt16.self)
-            for x in 0..<width { row[x] = Float16(y < height / 2 ? 1 : 0).bitPattern }
-        }
-        CVPixelBufferUnlockBaseAddress(depth, [])
-        let map = RawDepthMap(depth: depth, contentRect: CGRect(x: 0, y: 0, width: width, height: height),
-                              originalWidth: width, originalHeight: height)
-        let renderer = StereoRenderer(depthEstimator: DepthEstimator())
-        let session = StereoRenderer.VideoTemporalSession()
-        for center in [64, 161] {
-            let colour = try PixelBufferUtilities.makePixelBuffer(width: width, height: height, pixelFormat: kCVPixelFormatType_32BGRA)
-            CVPixelBufferLockBaseAddress(colour, [])
-            let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(colour))
-            for y in 0..<height {
-                let row = base.advanced(by: y * CVPixelBufferGetBytesPerRow(colour)).assumingMemoryBound(to: UInt32.self)
-                for x in 0..<width { row[x] = abs(x - center) <= 4 ? 0xffffffff : 0xff000000 }
-            }
-            CVPixelBufferUnlockBaseAddress(colour, [])
-            let pair = try renderer.makeLiveVideoFrame(from: colour, rawDepth: map, strength: 1.5,
-                                                        options: Stereo3DOptions(), session: session)
-            CVPixelBufferLockBaseAddress(pair, .readOnly)
-            defer { CVPixelBufferUnlockBaseAddress(pair, .readOnly) }
-            let pixels = try XCTUnwrap(CVPixelBufferGetBaseAddress(pair))
-            for y in [16, 64] {
-                let row = pixels.advanced(by: y * CVPixelBufferGetBytesPerRow(pair)).assumingMemoryBound(to: UInt8.self)
-                let centers = try [0, width].map { eye -> Double in
-                    let stripe = (0..<width).filter { row[(eye + $0) * 4 + 1] > 120 }
-                    XCTAssertTrue((8...10).contains(stripe.count), "The live preview lost the stripe in one eye")
-                    let first = try XCTUnwrap(stripe.first), last = try XCTUnwrap(stripe.last)
-                    return Double(first + last) / 2
-                }
-                XCTAssertEqual((centers[0] + centers[1]) / 2, Double(center), accuracy: 1)
-                if y < height / 2 { XCTAssertGreaterThan(centers[0], centers[1]) }
-                else { XCTAssertLessThan(centers[0], centers[1]) }
-            }
-        }
+    func testLiveDecoderProducesMetalCompatibleFrames() async throws {
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "live-preview-portrait", withExtension: "mp4"))
+        let asset = AVURLAsset(url: url)
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        let track = try XCTUnwrap(tracks.first)
+        let duration = try await asset.load(.duration)
+        let (size, transform) = try await track.load(.naturalSize, .preferredTransform)
+        let bounds = CGRect(origin: .zero, size: size).applying(transform)
+        let output = LiveWebEncoder.compositionOutput(track: track, duration: duration, frameRate: 8,
+                                                      renderSize: bounds.size, transform: transform)
+        let reader = try AVAssetReader(asset: asset)
+        reader.add(output)
+        XCTAssertTrue(reader.startReading())
+        defer { reader.cancelReading() }
+        let sample = try XCTUnwrap(output.copyNextSampleBuffer())
+        let frame = try XCTUnwrap(CMSampleBufferGetImageBuffer(sample))
+        XCTAssertNotNil(CVPixelBufferGetIOSurface(frame))
+        let map = try await DepthEstimator().predictRawDepth(pixelBuffer: frame, model: .depthAnythingV2SmallF16, quality: .quality)
+        let renderer = try XCTUnwrap(MetalStereoRenderer.shared)
+        let pair = try renderer.makeSBS(from: frame, depth: map.depth, parameters: .init(
+            maxShift: 4, convergence: 0.5, depthMin: 0, depthMax: 1, depthCrop: map.normalizedCrop))
+        XCTAssertEqual(CVPixelBufferGetWidth(pair), CVPixelBufferGetWidth(frame) * 2)
     }
 
     func testSeekProducesJustTheRequestedTailWithAudioOnAZeroBasedClock() async throws {

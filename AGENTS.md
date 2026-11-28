@@ -89,6 +89,10 @@ CPU/CIKernel paths exist only as fallbacks. See `README.md` for the full pipelin
 
 ## Build & test
 
+Use the **Debug** configuration for local development and whenever the user asks to install StereoShift on their iPhone. In the paywall, **Debug: unlock paid access** enables paid features, including Web Share, for the current app session.
+
+Use the **Release** configuration for App Store archives and publishing. Compile the developer unlock only under `#if DEBUG`. Production builds must require the appropriate StoreKit entitlement for paid features.
+
 ```bash
 # Build (no signing needed)
 xcodebuild -project StereoShift.xcodeproj -scheme StereoShift \

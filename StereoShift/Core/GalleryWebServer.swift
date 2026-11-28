@@ -2038,7 +2038,9 @@ final class GalleryWebServer: ObservableObject {
     .view-modes { display: inline-flex; padding: 2px; border: 1px solid var(--viewer-divider); border-radius: 12px; }
     .view-modes button { padding: 7px 10px; background: transparent; }
     .view-modes [aria-pressed="true"] { background: var(--btn-outline-bg); box-shadow: inset 0 0 0 1px var(--viewer-divider); }
-    .viewer-stage { min-height: 0; overflow: auto; }
+    .viewer-stage { position: relative; min-height: 0; overflow: auto; }
+    .window-stereo { position: absolute; inset: 0; width: 100%; height: 100%; background: var(--bg); opacity: 0; pointer-events: none; }
+    .window-stereo.presenting { opacity: 1; pointer-events: auto; }
     .viewer-navigation { display: flex; justify-content: center; gap: 12px; }
     .step { min-height: 44px; margin: 6px 0; padding: 0 16px; }
     .step:disabled { opacity: .4; }
@@ -2230,7 +2232,8 @@ final class GalleryWebServer: ObservableObject {
           """ : "")
           <div class="view-modes" role="group" aria-label="Viewing mode">
             <button id="sbsButton" aria-pressed="true">Side by side</button>
-            <button id="vrButton" aria-pressed="false">Headset 3D</button>
+            <button id="windowButton" aria-pressed="false">Window 3D</button>
+            <button id="vrButton" aria-pressed="false">Immersive 3D</button>
           </div>
           <button id="closeButton" class="btn-outline">Close</button>
         </div>
@@ -2292,6 +2295,7 @@ final class GalleryWebServer: ObservableObject {
     const viewerBody = document.getElementById('viewerBody');
     const closeButton = document.getElementById('closeButton');
     const vrButton = document.getElementById('vrButton');
+    const windowButton = document.getElementById('windowButton');
     let previewVideoElement = null;
     let previewRequest = null;
     let previewURL = null;
@@ -2304,7 +2308,7 @@ final class GalleryWebServer: ObservableObject {
     filter.addEventListener('change', () => { state.kind = filter.value; resetAndLoad(); });
     previousButton.onclick = () => navigateItem(-1);
     nextButton.onclick = () => navigateItem(1);
-    sbsButton.onclick = () => xrRuntime.session?.end();
+    sbsButton.onclick = endViewerXR;
     document.addEventListener('keydown', event => {
       if (!state.activeItem || dialogBackdrop.classList.contains('show') ||
           event.target.closest('input, select, video, textarea') || event.altKey || event.metaKey || event.ctrlKey) return;
@@ -2325,6 +2329,7 @@ final class GalleryWebServer: ObservableObject {
 
     const xrRuntime = {
       session: null,
+      inline: false,
       refSpace: null,
       canvas: null,
       gl: null,
@@ -2626,7 +2631,7 @@ final class GalleryWebServer: ObservableObject {
 
     function updateXRToolbar(message) {
       const {overlayCanvas: canvas, overlayContext: context, mediaElement, sourceType, hoverMask, scrub} = xrRuntime;
-      if (!context) return;
+      if (!context || xrRuntime.inline) return;
       const video = sourceType === 'video' ? mediaElement : null;
       const buttons = video ? videoButtons : photoButtons;
       const timeline = video && playbackTimeline(video);
@@ -2698,6 +2703,7 @@ final class GalleryWebServer: ObservableObject {
     }
 
     function hideVideoTimeLabel() {
+      directControls.hidden = true;
       viewerTime.classList.add('hidden');
       viewerTime.textContent = '00:00 / 00:00';
     }
@@ -2714,12 +2720,13 @@ final class GalleryWebServer: ObservableObject {
 
       if (video !== previewVideoElement && video !== xrRuntime.mediaElement) return;
       showVideoTimeLabel();
-      const stream = livePlayback?.video === video ? livePlayback : null;
+      directControls.hidden = !xrRuntime.inline && video.controls !== false;
       const {position, duration: length} = playbackTimeline(video);
       const current = formatVideoTime(position || 0);
       const total = Number.isFinite(length) ? formatVideoTime(length) : '…';
-      if (stream && !directControls.hidden) {
-        directSeek.max = length || 0;
+      if (!directControls.hidden) {
+        directSeek.disabled = !Number.isFinite(length) || length <= 0;
+        directSeek.max = directSeek.disabled ? 0 : length;
         if (!directSeek.matches(':active')) directSeek.value = position;
         directPlay.textContent = video.paused ? 'Play' : 'Pause';
       }
@@ -3044,6 +3051,7 @@ final class GalleryWebServer: ObservableObject {
 
     function releaseXRMedia() {
       const xr = xrRuntime;
+      if (xr.inline) xr.canvas.classList.remove('presenting');
       if (xr.videoLayer) {
         try { xr.session.updateRenderState({layers: [xr.glLayer]}); } catch (_) {}
         xr.videoLayer.destroy?.();
@@ -3108,6 +3116,33 @@ final class GalleryWebServer: ObservableObject {
       gl.drawArrays(gl.TRIANGLES, 0, vertexCount);
     }
 
+    function drawWindowStereo(now, views) {
+      const xr = xrRuntime;
+      const {gl, glLayer, canvas, mediaElement} = xr;
+      const left = views.find(view => view.eye === 'left');
+      const right = views.find(view => view.eye === 'right');
+      if (!left || !right) {
+        endViewerXR();
+        showDialog('This browser provided a single view. Window 3D needs a headset browser with inline stereo enabled.', 'Window 3D unavailable');
+        return;
+      }
+      if (!mediaElement) return;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, glLayer.framebuffer);
+      gl.clearColor(0, 0, 0, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      if (xr.sourceType === 'video') uploadDecodedVideo(gl, mediaElement, now);
+      // The browser maps each viewport to the same on-page canvas rectangle.
+      const aspect = canvas.clientWidth / Math.max(1, canvas.clientHeight);
+      const scale = Math.min(2 / xr.mediaHeight, 2 * aspect / xr.mediaWidth);
+      const fit = mat4Scale(scale / aspect, scale, 1);
+      for (const view of [left, right]) {
+        const vp = glLayer.getViewport(view);
+        if (!vp) return;
+        gl.viewport(vp.x, vp.y, vp.width, vp.height);
+        drawTexturedPlane(gl, view.eye, fit, xr.positionBuffer, xr.texCoordBuffer, xr.texture, xr.vertexCount);
+      }
+    }
+
     function onXRFrame(_time, frame) {
       const session = frame.session;
       if (session !== xrRuntime.session) return;
@@ -3115,6 +3150,11 @@ final class GalleryWebServer: ObservableObject {
 
       const pose = frame.getViewerPose(xrRuntime.refSpace);
       if (!pose || !xrRuntime.gl) {
+        return;
+      }
+
+      if (xrRuntime.inline) {
+        drawWindowStereo(_time, pose.views);
         return;
       }
 
@@ -3237,7 +3277,7 @@ final class GalleryWebServer: ObservableObject {
       const gl = xrRuntime.gl;
       if (!gl) return;
       const liveVideo = type === 'video' && element.dataset.live === 'true';
-      if (!xrRuntime.projectionBinding && xrRuntime.baseScale !== (liveVideo ? .75 : 1)) {
+      if (!xrRuntime.inline && !xrRuntime.projectionBinding && xrRuntime.baseScale !== (liveVideo ? .75 : 1)) {
         Object.assign(xrRuntime, createXRDisplay(xrRuntime.session, gl, false, liveVideo));
       }
       sizeXRMedia(gl, element, type);
@@ -3260,6 +3300,7 @@ final class GalleryWebServer: ObservableObject {
       } else uploadMediaTexture(gl, xrRuntime.texture, textureSource);
       xrRuntime.mediaElement = element;
       xrRuntime.sourceType = type;
+      if (xrRuntime.inline) xrRuntime.canvas.classList.add('presenting');
       syncNavigation();
     }
 
@@ -3348,77 +3389,116 @@ final class GalleryWebServer: ObservableObject {
       return {glLayer: layer, projectionBinding: null, projectionFramebuffer: null, baseScale};
     }
 
-    let startingXR = false;
-    async function startXRPlayback() {
-      if (!state.activeItem || xrRuntime.session || startingXR) return;
+    let xrRequest = 0;
+    function endViewerXR() {
+      ++xrRequest;
+      const session = xrRuntime.session;
+      if (session) {
+        stopXRPlayback();
+        session.end().catch(() => {});
+      }
+    }
+
+    async function startXRPlayback(inline = false) {
+      if (!state.activeItem || !previewReady || (xrRuntime.session && xrRuntime.inline === inline)) return;
+      endViewerXR();
+      const request = xrRequest;
+      const title = inline ? 'Window 3D' : 'Immersive 3D';
       if (!window.isSecureContext || !navigator.xr) {
-        showDialog('Open the HTTPS sharing link in a headset browser that supports passthrough, such as Meta Quest Browser on Quest 3. You can use Side by side on this browser.', 'Headset 3D');
+        showDialog('Open the HTTPS sharing link in a headset browser that supports ' +
+          (inline ? 'inline stereo.' : 'passthrough.'), title);
         return;
       }
       const item = state.activeItem;
       let session;
       let gl;
       let stage = 'session';
-      startingXR = true;
+      let canvas;
       try {
         // Ask from the button gesture. A preflight probe can be stale after headset wake.
         // Navigation can reach a video even when the session opens on a photo.
         const projection = window.XRWebGLBinding?.prototype;
-        const requestLayers = !item.live && typeof window.XRMediaBinding === 'function' &&
+        const requestLayers = !inline && !item.live && typeof window.XRMediaBinding === 'function' &&
           typeof projection?.createProjectionLayer === 'function' && typeof projection?.getViewSubImage === 'function';
-        const init = requestLayers ? {optionalFeatures: ['layers']} : {};
-        session = await navigator.xr.requestSession('immersive-ar', init);
+        const init = inline ? {requiredFeatures: ['inline-stereo']} : (requestLayers ? {optionalFeatures: ['layers']} : {});
+        session = await navigator.xr.requestSession(inline ? 'inline' : 'immersive-ar', init);
         let ended = false;
         session.addEventListener('end', () => {
           ended = true;
           if (xrRuntime.session === session) stopXRPlayback();
         }, { once: true });
-        if (session.environmentBlendMode === 'opaque') throw new Error('The headset opened an opaque display. Enable passthrough and retry.');
+        if (!inline && session.environmentBlendMode === 'opaque') throw new Error('The headset opened an opaque display. Enable passthrough and retry.');
         stage = 'display';
-        const canvas = document.createElement('canvas');
+        canvas = document.createElement('canvas');
         const attributes = {xrCompatible: true, alpha: true, premultipliedAlpha: true, antialias: false, depth: false, stencil: false};
         gl = canvas.getContext('webgl2', attributes) || canvas.getContext('webgl', attributes);
         if (!gl) throw new Error('A headset graphics context could not be created.');
         if (!gl.getContextAttributes()?.xrCompatible) await gl.makeXRCompatible?.();
-        const refSpace = await session.requestReferenceSpace('local');
-        if (ended || state.activeItem !== item || !previewReady) {
+        const refSpace = await session.requestReferenceSpace(inline ? 'viewer' : 'local');
+        if (ended || request !== xrRequest || state.activeItem !== item || !previewReady) {
           if (!ended) await session.end();
           gl.getExtension('WEBGL_lose_context')?.loseContext();
           return;
         }
-        const display = createXRDisplay(session, gl, requestLayers, item.live);
-        Object.assign(xrRuntime, setupXRRenderer(gl), display, { session, canvas, gl, refSpace, zoom: 1, leftLatch: 0 });
-        session.addEventListener('selectstart', beginXRSeek);
-        session.addEventListener('select', selectXRControl);
-        session.addEventListener('selectend', endXRSeek);
-        session.addEventListener('inputsourceschange', event => {
-          if (xrRuntime.scrub && event.removed.includes(xrRuntime.scrub.input)) {
-            xrRuntime.scrub = null;
-            updateXRToolbar();
-          }
-        });
+        if (inline) {
+          canvas.className = 'window-stereo';
+          canvas.setAttribute('aria-label', 'Stereoscopic preview');
+          viewerBody.parentElement.appendChild(canvas);
+          canvas.onclick = toggleVideoPlaybackFromController;
+          const resize = () => {
+            const ratio = Math.min(window.devicePixelRatio || 1, 2);
+            const w = Math.max(2, 2 * Math.round(canvas.clientWidth * ratio / 2));
+            const h = Math.max(1, Math.round(canvas.clientHeight * ratio));
+            if (canvas.width !== w) canvas.width = w;
+            if (canvas.height !== h) canvas.height = h;
+          };
+          resize();
+          const observer = new ResizeObserver(resize);
+          observer.observe(canvas);
+          session.addEventListener('end', () => observer.disconnect(), {once: true});
+        }
+        const display = createXRDisplay(session, gl, requestLayers, !inline && item.live);
+        Object.assign(xrRuntime, setupXRRenderer(gl), display, {session, canvas, gl, refSpace, inline, zoom: 1, leftLatch: 0});
+        if (!inline) {
+          session.addEventListener('selectstart', beginXRSeek);
+          session.addEventListener('select', selectXRControl);
+          session.addEventListener('selectend', endXRSeek);
+          session.addEventListener('inputsourceschange', event => {
+            if (xrRuntime.scrub && event.removed.includes(xrRuntime.scrub.input)) {
+              xrRuntime.scrub = null;
+              updateXRToolbar();
+            }
+          });
+        }
         presentXRMedia(viewerBody.querySelector('img,video'), item.type);
-        vrButton.setAttribute('aria-pressed', 'true');
+        if (previewVideoElement) updateVideoTimeLabel(previewVideoElement);
+        windowButton.setAttribute('aria-pressed', String(inline));
+        vrButton.setAttribute('aria-pressed', String(!inline));
         sbsButton.setAttribute('aria-pressed', 'false');
         session.requestAnimationFrame(onXRFrame);
       } catch (error) {
         if (session) await session.end().catch(() => {});
         gl?.getExtension('WEBGL_lose_context')?.loseContext();
-        if (state.activeItem === item) {
+        canvas?.remove();
+        if (request === xrRequest && state.activeItem === item) {
           let message;
           if (error.name === 'SecurityError') {
             message = 'The browser blocked headset access for this address. Open the trusted HTTPS public link from Web Share and enter your PIN.';
+          } else if (inline && error.name === 'NotSupportedError') {
+            message = 'This browser does not offer inline stereo. Check for a Meta Quest Browser update and try again.';
+          } else if (inline) {
+            message = 'The browser could not open a stereo window. ' + (error.message || error.name);
           } else if (error.name === 'NotAllowedError') {
-            message = 'Allow spatial tracking for this site in your headset browser, then select Headset 3D again.';
+            message = 'Allow spatial tracking for this site in your headset browser, then select Immersive 3D again.';
           } else if (stage === 'session' && error.name === 'NotSupportedError') {
             message = 'This browser did not offer a passthrough session. Open the link directly in your headset browser and check that mixed reality is enabled.';
           } else {
             message = (stage === 'display' ? 'The headset could not display this item. ' : 'The headset could not start room view. ') +
-              (error.message || error.name || 'Retry Headset 3D.');
+              (error.message || error.name || 'Retry Immersive 3D.');
           }
-          showDialog(message, 'Headset 3D');
+          showDialog(message, title);
         }
-      } finally { startingXR = false; }
+      }
     }
 
     function stopXRPlayback() {
@@ -3430,6 +3510,9 @@ final class GalleryWebServer: ObservableObject {
       vrButton.setAttribute('aria-pressed', 'false');
       xrRuntime.session = null;
       xrRuntime.refSpace = null;
+      xrRuntime.canvas?.remove();
+      xrRuntime.inline = false;
+      windowButton.setAttribute('aria-pressed', 'false');
       xrRuntime.canvas = null;
       xrRuntime.gl = null;
       xrRuntime.program = null;
@@ -3466,9 +3549,8 @@ final class GalleryWebServer: ObservableObject {
       }
     }
 
-    vrButton.addEventListener('click', () => {
-      startXRPlayback();
-    });
+    windowButton.onclick = () => startXRPlayback(true);
+    vrButton.onclick = () => startXRPlayback(false);
 
     let activeListRequest = null;
 
@@ -3614,11 +3696,15 @@ final class GalleryWebServer: ObservableObject {
     const directControls = document.getElementById('directControls');
     const directSeek = document.getElementById('directSeek');
     const directPlay = document.getElementById('directPlay');
-    directSeek.addEventListener('change', () => livePlayback?.seek(Number(directSeek.value)));
+    directSeek.addEventListener('change', () => {
+      const position = Number(directSeek.value);
+      if (livePlayback) livePlayback.seek(position);
+      else if (previewVideoElement && !directSeek.disabled) previewVideoElement.currentTime = position;
+    });
     directPlay.addEventListener('click', () => {
       const video = previewVideoElement;
       if (!video) return;
-      if (video.ended) { livePlayback?.seek(0, true); return; }
+      if (video.ended && livePlayback) { livePlayback.seek(0, true); return; }
       if (video.paused) video.play().catch(() => {});
       else video.pause();
     });
@@ -3865,7 +3951,7 @@ final class GalleryWebServer: ObservableObject {
       state.activeItem = item;
       hideVideoTimeLabel();
       syncNavigation();
-      vrButton.disabled = true;
+      windowButton.disabled = vrButton.disabled = true;
       viewerTitle.textContent = item.id || '';
       viewerBody.innerHTML = '';
       previewVideoElement = null;
@@ -3882,8 +3968,9 @@ final class GalleryWebServer: ObservableObject {
           viewerTitle.textContent = 'Preparing live 3D…';
           const showStreamError = error => {
             if (previewVideoElement !== video) return;
-            vrButton.disabled = true;
-            if (xrRuntime.session) {
+            windowButton.disabled = vrButton.disabled = true;
+            if (xrRuntime.inline) releaseXRMedia();
+            if (xrRuntime.session && !xrRuntime.inline) {
               releaseXRMedia();
               updateXRToolbar('Video unavailable');
             } else {
@@ -3921,7 +4008,7 @@ final class GalleryWebServer: ObservableObject {
           retry.textContent = 'Retry photo';
           retry.onclick = () => openViewer(item);
           viewerBody.replaceChildren(retry);
-          if (!xrRuntime.session) showDialog(message, 'Photo unavailable');
+          if (!xrRuntime.session || xrRuntime.inline) showDialog(message, 'Photo unavailable');
         };
         image.onerror = () => {
           image.onerror = null;
@@ -3942,7 +4029,7 @@ final class GalleryWebServer: ObservableObject {
       function ready(element) {
         if (state.activeItem !== item) return;
         previewReady = true;
-        vrButton.disabled = false;
+        windowButton.disabled = vrButton.disabled = false;
         viewerTitle.textContent = item.id;
         presentXRMedia(element, item.type);
       }
@@ -4024,17 +4111,10 @@ final class GalleryWebServer: ObservableObject {
       }
     }
 
-    window.addEventListener('pagehide', releasePreview);
+    window.addEventListener('pagehide', () => { endViewerXR(); releasePreview(); });
 
     function closeViewer() {
-      if (xrRuntime.session) {
-        try {
-          xrRuntime.session.end();
-        } catch (_) {
-          stopXRPlayback();
-        }
-      }
-
+      endViewerXR();
       releasePreview();
       overlay.classList.remove('show');
       overlay.setAttribute('aria-hidden', 'true');

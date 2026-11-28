@@ -65,7 +65,7 @@ final class PhotoWebShareTests: XCTestCase {
         let defaults = UserDefaults(suiteName: UUID().uuidString)!
         let server = GalleryWebServer(runTunnel: { newPort, key, _ in
             await MainActor.run { port = newPort; originKey = key; ready.fulfill() }
-            try await Task.sleep(for: .seconds(180))
+            while !Task.isCancelled { try await Task.sleep(for: .seconds(60)) }
         }, localAddress: { nil }, photoPreferences: defaults)
         server.startGallery(photos: library)
         XCTAssertFalse(server.isRunning)
@@ -78,7 +78,10 @@ final class PhotoWebShareTests: XCTestCase {
         server.enablePublicLink()
         defer { server.stop() }
         await fulfillment(of: [ready], timeout: 10)
-        let client = URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
+        let configuration = URLSessionConfiguration.ephemeral
+        // Simulators may run the full-quality depth model on CPU before a fragment arrives.
+        configuration.timeoutIntervalForRequest = 180
+        let client = URLSession(configuration: configuration, delegate: NoRedirect(), delegateQueue: nil)
         defer { client.invalidateAndCancel() }
         var cookie: String?
         func get(_ path: String, _ method: String = "GET") async throws -> (Data, HTTPURLResponse) {

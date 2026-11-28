@@ -239,21 +239,3 @@ kernel void composeSBS(
         outTexture.write(c, gid);
     }
 }
-
-#include <CoreImage/CoreImage.h>
-
-// Two bounded depth samples per eye keep the live warp within a video frame.
-// Export uses the full occlusion search above.
-[[stitchable]] float4 liveVideoSBS(coreimage::sampler colour, coreimage::sampler depth,
-                                  float4 tuning, float eyeWidth, coreimage::destination dest) {
-    float2 pixel = dest.coord();
-    bool rightEye = pixel.x >= eyeWidth;
-    pixel.x -= rightEye ? eyeWidth : 0.0f;
-    float2 source = pixel;
-    for (int i = 0; i < 2; ++i) {
-        float d = depth.sample(depth.transform(source)).r;
-        float disparity = saturate((d - tuning.x) * tuning.y) - tuning.z;
-        source.x = clamp(pixel.x + (rightEye ? tuning.w : -tuning.w) * disparity, 0.5f, eyeWidth - 0.5f);
-    }
-    return colour.sample(colour.transform(source));
-}

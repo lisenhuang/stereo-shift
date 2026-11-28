@@ -22,6 +22,12 @@ final class DebugPaidAccessUITests: XCTestCase {
         app.buttons["Close"].tap()
         XCTAssertFalse(upgrade.exists)
 
+        app.buttons["Gallery"].tap()
+        app.buttons["Start Network Share"].tap()
+        let stop = app.buttons["Stop Web Share"]
+        XCTAssertTrue(stop.waitForExistence(timeout: 8))
+        stop.tap()
+
         app.terminate()
         app.launch()
         XCTAssertTrue(upgrade.waitForExistence(timeout: 10))

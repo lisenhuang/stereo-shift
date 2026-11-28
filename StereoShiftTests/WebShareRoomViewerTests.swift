@@ -76,7 +76,8 @@ final class WebShareRoomViewerTests: XCTestCase {
             let asset = try XCTUnwrap(assets.compactMap { item -> PHAsset? in
                 guard let uuid = UUID(uuidString: (item.mediaPath as NSString).lastPathComponent) else { return nil }
                 return shares.item(uuid)
-            }.first { asset in PHAssetResource.assetResources(for: asset).contains { $0.originalFilename == name } })
+            }.first { asset in PHAssetResource.assetResources(for: asset).contains { $0.originalFilename == name } },
+                "Camera fixture \(name) missing from \(assets.count) visible Photos assets (authorization \(PHPhotoLibrary.authorizationStatus(for: .readWrite).rawValue))")
             let response = try await shares.response(for: asset, thumbnail: false)
             var bytes = Data()
             while response.body.remaining > 0 { bytes.append(try response.body.read()) }
@@ -275,6 +276,85 @@ final class WebShareRoomViewerTests: XCTestCase {
             return viewerTitle.textContent;
             """, arguments: ["cameraPreview": cameraPreview], in: nil, contentWorld: .page)
         XCTAssertEqual(result as? String, "Photo 2")
+    }
+
+    func testStereoWindowDrawsEachEyeAndKeepsBrowserPlaybackControls() async throws {
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "live-preview-sbs", withExtension: "mp4"))
+        let movie = try Data(contentsOf: url).base64EncodedString()
+        let web = try await openViewer(photos: false, fixture: """
+            window.requested = [];
+            window.windowSupported = true;
+            const xr = {async requestSession(mode, init) {
+              requested.push(mode);
+              if(mode!=='inline' || init.requiredFeatures?.join()!=='inline-stereo' || init.optionalFeatures)
+                throw new Error('Unexpected session or tracking request');
+              if(!window.windowSupported) throw new DOMException('unsupported','NotSupportedError');
+              const s=new EventTarget();
+              return Object.assign(s, {environmentBlendMode:'opaque',inputSources:[],
+                updateRenderState(value){this.renderState=value;},
+                async requestReferenceSpace(kind){if(kind!=='viewer')throw new Error('Tracking requested');return {};},
+                requestAnimationFrame(){}, async end(){this.dispatchEvent(new Event('end'));}
+              });
+            }};
+            Object.defineProperty(navigator,'xr',{value:xr,configurable:true});
+            window.XRWebGLLayer=class {
+              constructor(session,gl){ this.gl=gl; this.framebuffer=null; }
+              getViewport(view){ const w=this.gl.drawingBufferWidth/2; return {x:view.eye==='right'?w:0,y:0,width:w,height:this.gl.drawingBufferHeight}; }
+            };
+            const art=document.createElement('canvas'); art.width=120; art.height=60;
+            const ctx=art.getContext('2d');ctx.fillStyle='red';ctx.fillRect(0,0,60,60);ctx.fillStyle='blue';ctx.fillRect(60,0,60,60);
+            const pic=art.toDataURL();
+            const items=[{id:'Still',type:'image',mediaPath:pic,thumbnailPath:pic},
+              {id:'Movie',type:'video',mediaPath:'data:video/mp4;base64,\(movie)',thumbnailPath:pic}];
+            window.fetch=async()=>new Response(JSON.stringify({items,hasMore:false}));
+            """)
+        defer { web.removeFromSuperview() }
+        let checked = try await web.callAsyncJavaScript("""
+            async function wait(check,label) {
+              for(let i=0;i<180;i++){if(check())return;await new Promise(r=>setTimeout(r,25));}
+              throw new Error(label+' '+dialogMessage.textContent);
+            }
+            const render=(eyes)=>onXRFrame(20,{session:xrRuntime.session,getViewerPose:()=>({views:eyes.map(eye=>({eye}))})});
+            grid.firstElementChild.click();
+            await wait(()=>previewReady,'photo');
+            windowButton.click();
+            await wait(()=>xrRuntime.mediaElement,'inline session');
+            const {gl,canvas,session}=xrRuntime;
+            render(['right','left']);
+            if(!canvas.isConnected || !canvas.classList.contains('presenting') || vrButton.getAttribute('aria-pressed')!=='false')
+              throw new Error('Window canvas did not present');
+            function pixel(fraction){const out=new Uint8Array(4);gl.readPixels(Math.floor(gl.drawingBufferWidth*fraction),
+              Math.floor(gl.drawingBufferHeight/2),1,1,gl.RGBA,gl.UNSIGNED_BYTE,out);return out;}
+            if(pixel(.25)[0]<200 || pixel(.75)[2]<200)throw new Error('Incorrect stereo routing');
+            nextButton.click();
+            await wait(()=>previewReady && xrRuntime.sourceType==='video','movie');
+            if(xrRuntime.session!==session || directControls.hidden)throw new Error('Lost session or player controls');
+            const video=previewVideoElement;
+            video.pause();
+            directSeek.value=.5;directSeek.dispatchEvent(new Event('change'));
+            await wait(()=>!video.seeking && Math.abs(video.currentTime-.5)<.1,'window seek');
+            if(!video.paused)throw new Error('Seek resumed paused movie');
+            render(['left','right']);
+            sbsButton.click();
+            if(canvas.isConnected || xrRuntime.session || previewVideoElement!==video || !directControls.hidden)
+              throw new Error('Exiting window disturbed playback');
+            windowButton.click();await wait(()=>xrRuntime.session,'second session');
+            render(['none']);
+            if(xrRuntime.session || !dialogBackdrop.classList.contains('show'))throw new Error('Mono session presented as stereo');
+            dialogCloseButton.click();
+            window.windowSupported=false;
+            windowButton.click();
+            await wait(()=>dialogBackdrop.classList.contains('show'),'unavailable window guidance');
+            if(!dialogMessage.textContent.includes('inline stereo'))throw new Error('Missing unsupported explanation');
+            const requestsBeforeClose=requested.length;
+            dialogCloseButton.click();
+            window.windowSupported=true;
+            windowButton.click();closeViewer();
+            await new Promise(r=>setTimeout(r,100));
+            return requestsBeforeClose===3 && requested.every(mode=>mode==='inline') &&
+              !xrRuntime.session && !document.querySelector('.window-stereo') && !state.activeItem;
+            """, arguments: [:], in: nil, contentWorld: .page)
+        XCTAssertEqual(checked as? Bool, true)
     }
 
     func testSystemPhotoRetriesBusyRequestsAndRecoversAfterManualRetry() async throws {

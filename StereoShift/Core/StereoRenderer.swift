@@ -100,13 +100,6 @@ final class StereoRenderer {
     private let depthEstimator: DepthEstimator
     private let ciContext = CIContext(options: [.cacheIntermediates: false])
     private var kernelWarpIsHealthy = true
-    private static let liveVideoKernel: CIKernel? = {
-        guard let url = Bundle.main.url(forResource: "default", withExtension: "metallib"),
-              let library = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
-        return try? CIKernel(functionName: "liveVideoSBS", fromMetalLibraryData: library)
-    }()
-    private var liveDepth: (buffer: CVPixelBuffer, image: CIImage, low: Float, range: Float, convergence: Float)?
-
     private static let stereoWarpKernel: CIKernel? = {
         let source = """
         kernel vec4 stereoWarp(sampler colorImage, sampler depthImage, float direction, float maxShift, float minDepth, float invRange, float invertDepth, float gamma) {
@@ -206,45 +199,6 @@ final class StereoRenderer {
     /// statistics are exponentially smoothed across frames via the session.
     func makeSBSVideoFrame(from rgb: CVPixelBuffer, rawDepth: RawDepthMap, strength: Float, options: Stereo3DOptions, session: VideoTemporalSession) throws -> CVPixelBuffer {
         try makeSBSWithRawDepth(from: rgb, rawDepth: rawDepth, strength: strength, options: options, session: session)
-    }
-
-    func makeLiveVideoFrame(from frame: CVPixelBuffer, rawDepth: RawDepthMap, strength: Float,
-                            options: Stereo3DOptions, session: VideoTemporalSession) throws -> CVPixelBuffer {
-        guard let kernel = Self.liveVideoKernel else {
-            return try makeSBSVideoFrame(from: frame, rawDepth: rawDepth, strength: strength, options: options, session: session)
-        }
-        let colour = CIImage(cvPixelBuffer: frame)
-        let extent = colour.extent
-        if liveDepth?.buffer !== rawDepth.depth {
-            let stats = metalDepthStats(for: rawDepth)
-            let range = max(stats.hi - stats.lo, 0.0001)
-            let depth = CIImage(cvPixelBuffer: rawDepth.depth, options: [.colorSpace: NSNull()])
-            var crop = rawDepth.contentRect
-            crop.origin.y = depth.extent.height - crop.maxY
-            let map = depth.cropped(to: crop)
-                .transformed(by: CGAffineTransform(translationX: -crop.minX, y: -crop.minY))
-                .transformed(by: CGAffineTransform(scaleX: extent.width / crop.width, y: extent.height / crop.height))
-                .clampedToExtent()
-            liveDepth = (rawDepth.depth, map, stats.lo, range, min(0.7, max(0.3, (stats.median - stats.lo) / range)))
-        }
-        guard let map = liveDepth else { throw StereoPipelineError.modelOutputNotFound }
-        let width = Float(extent.width)
-        let baseline = RefinedServerPreset.forProfile(options.renderProfile).baselinePerEye
-        let shift = min(baseline * min(1.5, max(0, strength)) * width / 1440, width * 0.025) * min(1, map.range / 0.25)
-        let tuning = CIVector(x: CGFloat(map.low), y: CGFloat(1 / map.range),
-                              z: CGFloat(map.convergence), w: CGFloat(shift))
-        let outputExtent = CGRect(x: 0, y: 0, width: extent.width * 2, height: extent.height)
-        guard let pair = kernel.apply(extent: outputExtent, roiCallback: { _, tile in
-            // Core Image can tile across the stereo seam. Map the requested output tile
-            // back to both source intervals before adding the warp's horizontal margin.
-            let left = tile.intersection(extent)
-            let right = tile.offsetBy(dx: -extent.width, dy: 0).intersection(extent)
-            return left.union(right).insetBy(dx: -CGFloat(shift) - 2, dy: -1)
-        }, arguments: [colour, map.image, tuning, extent.width]) else { throw StereoPipelineError.mediaDecodingFailed }
-        let output = try PixelBufferUtilities.makePixelBuffer(width: Int(extent.width) * 2, height: Int(extent.height),
-                                                             pixelFormat: kCVPixelFormatType_32BGRA)
-        ciContext.render(pair, to: output, bounds: pair.extent, colorSpace: CGColorSpaceCreateDeviceRGB())
-        return output
     }
 
     /// Renders one video frame. Identical to `makeSBS(from:depth:strength:options:)` except
