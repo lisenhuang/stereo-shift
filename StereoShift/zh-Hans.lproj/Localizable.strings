@@ -309,7 +309,8 @@
 
 "Share Live 3D Video" = "分享实时 3D 视频";
 "Stop Live Video" = "停止分享实时视频";
-"Open the link on your headset, choose Watch Live 3D, then Headset 3D. Keep StereoShift open while watching." = "在头显中打开链接，选择“Watch Live 3D”，然后选择“Headset 3D”。观看时请保持 StereoShift 在前台运行。";
+"Open the link in your VR headset’s browser, choose Watch Live 3D, then select a 3D viewing mode." = "在 VR 头显的浏览器中打开链接，选择 Watch Live 3D，然后选择 3D 观看模式。";
+"To keep Web Share running, keep StereoShift in the foreground on your iPhone." = "要保持网页共享开启，请在 iPhone 上保持 StereoShift 在前台运行。";
 
 "Sharing selected iPhone photos and videos" = "正在分享所选的 iPhone 照片和视频";
 "Sharing your limited Photos library" = "正在分享有限访问的照片图库";

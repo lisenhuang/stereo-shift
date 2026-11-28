@@ -395,8 +395,10 @@ struct GalleryView: View {
                 }
                 if webServer.isRunning {
                     VStack(alignment: .leading, spacing: 8) {
+                        Label("To keep Web Share running, keep StereoShift in the foreground on your iPhone.", systemImage: "info.circle")
+                            .font(.subheadline)
                         if webServer.isSharingLiveVideo {
-                            Text("Open the link on your headset, choose Watch Live 3D, then Headset 3D. Keep StereoShift open while watching.")
+                            Text("Open the link in your VR headset’s browser, choose Watch Live 3D, then select a 3D viewing mode.")
                                 .font(.subheadline)
                             Button("Stop Live Video") { webServer.removeLiveVideo() }
                                 .buttonStyle(.bordered)

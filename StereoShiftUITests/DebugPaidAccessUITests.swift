@@ -26,7 +26,10 @@ final class DebugPaidAccessUITests: XCTestCase {
         app.buttons["Start Network Share"].tap()
         let stop = app.buttons["Stop Web Share"]
         XCTAssertTrue(stop.waitForExistence(timeout: 8))
+        let reminder = app.staticTexts["To keep Web Share running, keep StereoShift in the foreground on your iPhone."]
+        XCTAssertTrue(reminder.exists)
         stop.tap()
+        XCTAssertFalse(reminder.exists)
 
         app.terminate()
         app.launch()

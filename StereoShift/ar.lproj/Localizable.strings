@@ -309,7 +309,8 @@
 
 "Share Live 3D Video" = "مشاركة فيديو ثلاثي الأبعاد مباشرةً";
 "Stop Live Video" = "إيقاف مشاركة الفيديو المباشر";
-"Open the link on your headset, choose Watch Live 3D, then Headset 3D. Keep StereoShift open while watching." = "افتح الرابط في نظارة الواقع الافتراضي واختر Watch Live 3D ثم Headset 3D. أبقِ StereoShift مفتوحًا أثناء المشاهدة.";
+"Open the link in your VR headset’s browser, choose Watch Live 3D, then select a 3D viewing mode." = "افتح الرابط في متصفح نظارة الواقع الافتراضي، واختر Watch Live 3D، ثم اختر وضع عرض ثلاثي الأبعاد.";
+"To keep Web Share running, keep StereoShift in the foreground on your iPhone." = "لإبقاء المشاركة عبر الويب نشطة، أبقِ تطبيق StereoShift في الواجهة على iPhone.";
 
 "Sharing selected iPhone photos and videos" = "تتم مشاركة الصور والفيديوهات المحددة من iPhone";
 "Sharing your limited Photos library" = "تتم مشاركة مكتبة الصور ذات الوصول المحدود";

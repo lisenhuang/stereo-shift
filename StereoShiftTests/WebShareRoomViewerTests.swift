@@ -19,10 +19,10 @@ final class WebShareRoomViewerTests: XCTestCase {
         xr.requestSession = async (mode, init) => {
           if (!roomOK) throw new DOMException('AR unavailable', 'NotSupportedError');
           if (init.requiredFeatures?.length || init.optionalFeatures?.join() !== 'layers') throw new Error('Video layers must be optional');
-          if (mode !== 'immersive-ar') throw new Error('Expected passthrough');
+          if (!['immersive-ar','immersive-vr'].includes(mode)) throw new Error('Expected immersive mode');
           requests.push(mode);
           const session = new EventTarget();
-          Object.assign(session, { environmentBlendMode: 'alpha-blend', inputSources: [], renderState: {},
+          Object.assign(session, { environmentBlendMode: mode === 'immersive-vr' ? 'opaque' : 'alpha-blend', inputSources: [], renderState: {},
             enabledFeatures: grantLayers ? ['viewer','local','layers'] : ['viewer','local'],
             updateRenderState(value) {
               if (grantLayers && ('baseLayer' in value || !value.layers?.every(layer=>!(layer instanceof XRWebGLLayer))))
@@ -95,7 +95,7 @@ final class WebShareRoomViewerTests: XCTestCase {
             await wait(()=>grid.children.length===2 && !grid.innerText.includes('Video'), 'photo filter');
             grid.firstElementChild.click();
             await wait(()=>previewReady, 'first image');
-            vrButton.click();
+            arButton.click();
             await wait(()=>dialogBackdrop.classList.contains('show'), 'headset guidance');
             if (requests.length) throw new Error('Requested unsupported headset mode');
             dialogCloseButton.click();
@@ -107,7 +107,7 @@ final class WebShareRoomViewerTests: XCTestCase {
             previousButton.click();
             await wait(()=>previewReady && viewerTitle.textContent==='Photo 2', 'previous');
             window.roomOK=true; navigator.xr.dispatchEvent(new Event('devicechange'));
-            vrButton.click();
+            arButton.click();
             await wait(()=>xrRuntime.mediaElement, 'start room: '+dialogMessage.textContent);
             const session=xrRuntime.session, gl=xrRuntime.gl;
             const identity=mat4Scale(1,1,1);
@@ -261,7 +261,7 @@ final class WebShareRoomViewerTests: XCTestCase {
             select(0);
             await wait(()=>!xrRuntime.session && sbsButton.getAttribute('aria-pressed')==='true', 'return to side by side');
             window.grantLayers=false;
-            vrButton.click();
+            arButton.click();
             await wait(()=>xrRuntime.mediaElement,'room without optional layers');
             if(xrRuntime.projectionBinding || xrRuntime.session.renderState.baseLayer!==xrRuntime.glLayer)
               throw new Error('Missing core passthrough fallback');
@@ -272,7 +272,20 @@ final class WebShareRoomViewerTests: XCTestCase {
             releaseXRMedia();
             presentXRMedia(viewerBody.querySelector('img'),'image');
             if(xrRuntime.glLayer.scale!==1 || xrRuntime.session!==baseSession) throw new Error('Photo resolution did not recover');
+            vrButton.click();
+            await wait(()=>xrRuntime.mode==='immersive-vr' && xrRuntime.mediaElement,'switch to opaque VR');
+            if (requests.at(-1)!=='immersive-vr' || xrRuntime.session===baseSession ||
+                arButton.getAttribute('aria-pressed')!=='false' || vrButton.getAttribute('aria-pressed')!=='true')
+              throw new Error('Wrong immersive mode');
+            onXRFrame(50,{session:xrRuntime.session,getViewerPose:()=>({views})});
+            const vrGL=xrRuntime.gl, eyePixel=new Uint8Array(4);
+            for(const [x,channel] of [[75,0],[225,2]]) {
+              vrGL.readPixels(x,75,1,1,vrGL.RGBA,vrGL.UNSIGNED_BYTE,eyePixel);
+              if(eyePixel[channel]<200) throw new Error('Incorrect VR eye at '+x);
+            }
             await xrRuntime.session.end();
+            if(vrButton.getAttribute('aria-pressed')!=='false' || sbsButton.getAttribute('aria-pressed')!=='true')
+              throw new Error('VR exit did not restore side by side');
             return viewerTitle.textContent;
             """, arguments: ["cameraPreview": cameraPreview], in: nil, contentWorld: .page)
         XCTAssertEqual(result as? String, "Photo 2")
@@ -321,7 +334,7 @@ final class WebShareRoomViewerTests: XCTestCase {
             await wait(()=>xrRuntime.mediaElement,'inline session');
             const {gl,canvas,session}=xrRuntime;
             render(['right','left']);
-            if(!canvas.isConnected || !canvas.classList.contains('presenting') || vrButton.getAttribute('aria-pressed')!=='false')
+            if(!canvas.isConnected || !canvas.classList.contains('presenting') || arButton.getAttribute('aria-pressed')!=='false')
               throw new Error('Window canvas did not present');
             function pixel(fraction){const out=new Uint8Array(4);gl.readPixels(Math.floor(gl.drawingBufferWidth*fraction),
               Math.floor(gl.drawingBufferHeight/2),1,1,gl.RGBA,gl.UNSIGNED_BYTE,out);return out;}
