@@ -9,13 +9,17 @@ final class GalleryQuickTunnelUITests: XCTestCase {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = ["-appLanguage", "english", "-AppleLanguages", "(en)", "-AppleLocale", "en_NZ"]
+        _ = try await webShareStore(app: app, purchase: "lifetime")
         app.launch()
         app.buttons["Gallery"].tap()
         app.buttons["Start Network Share"].tap()
-        app.buttons["confirmWebShare"].tap()
         var viewerURL: URL?
         var localQR: URLComponents?
         for (label, publicLink) in [("Show QR Code", false), ("Show public link QR code", true)] {
+            if publicLink {
+                app.buttons["Enable Public Link"].tap()
+                app.alerts["Enable public link?"].buttons["Enable Public Link"].tap()
+            }
             let qr = app.buttons[label]
             XCTAssertTrue(qr.waitForExistence(timeout: publicLink ? 160 : 20))
             qr.tap()

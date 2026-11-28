@@ -3,20 +3,20 @@ import AudioToolbox
 import CoreMedia
 import CoreVideo
 import Foundation
-import UniformTypeIdentifiers
+import VideoToolbox
 
 /// The phone publishes a session URL, never a URL for the original 2D file.
 struct LiveWebVideo {
     let id = UUID()
     let asset: AVAsset
-    private let temporaryFile: PhotoWebFile?
+    let layout: WebVideoLayout
     let strength: Float
     let options: Stereo3DOptions
     let depthEstimator: DepthEstimator
 
-    init(asset: AVAsset, temporaryFile: PhotoWebFile? = nil, strength: Float, options: Stereo3DOptions, depthEstimator: DepthEstimator) {
+    init(asset: AVAsset, layout: WebVideoLayout = .mono, strength: Float, options: Stereo3DOptions, depthEstimator: DepthEstimator) {
         self.asset = asset
-        self.temporaryFile = temporaryFile
+        self.layout = layout
         self.strength = strength
         self.options = options
         self.depthEstimator = depthEstimator
@@ -32,6 +32,8 @@ struct LiveWebVideo {
 /// AVAssetWriter delivers the MP4 initialisation segment and successive media fragments
 /// in playback order. The HTTP sender acknowledges bytes after the socket accepts them.
 final class LiveWebEncoder: NSObject, AVAssetWriterDelegate {
+    // Matches AVVideoProfileLevelH264Main41 below.
+    static let videoCodec = "avc1.4d4029"
     private let pipe = AsyncThrowingStream<Data, Error>.makeStream()
     private let lock = NSLock()
     private var pendingBytes = 0
@@ -47,20 +49,26 @@ final class LiveWebEncoder: NSObject, AVAssetWriterDelegate {
         lock.withLock { pendingBytes -= count }
     }
 
-    func start(_ source: LiveWebVideo) -> Task<Void, Never> {
-        Task.detached(priority: .userInitiated) {
-            do {
-                try await self.encode(source)
-                self.pipe.continuation.finish()
-            } catch {
-                self.pipe.continuation.finish(throwing: error)
-            }
+    func start(_ source: LiveWebVideo, from startSeconds: Double = 0) -> Task<Void, Never> {
+        Task.detached(priority: .userInitiated) { await self.produce(source, from: startSeconds) }
+    }
+
+    func produce(_ source: LiveWebVideo, from startSeconds: Double) async {
+        do {
+            try Task.checkCancellation()
+            try await encode(source, from: startSeconds)
+            pipe.continuation.finish()
+        } catch {
+            pipe.continuation.finish(throwing: error)
         }
     }
 
-    private func encode(_ source: LiveWebVideo) async throws {
+    static func eyeSize(for orientedSize: CGSize) -> CGSize {
+        VideoProcessor.processingSize(for: orientedSize, maxDimension: 1280, maxShortDimension: 720)
+    }
+
+    private func encode(_ source: LiveWebVideo, from startSeconds: Double) async throws {
         let asset = source.asset
-        defer { withExtendedLifetime(source) {} }
         guard let track = try await asset.loadTracks(withMediaType: .video).first else {
             throw StereoPipelineError.noVideoTrack
         }
@@ -70,18 +78,33 @@ final class LiveWebEncoder: NSObject, AVAssetWriterDelegate {
         guard duration.seconds.isFinite, duration.seconds > 0, bounds.width > 0, bounds.height > 0 else {
             throw StereoPipelineError.mediaDecodingFailed
         }
-        // Match the preview's per-eye resolution and cap the work for high-frame-rate inputs.
-        let size = VideoProcessor.processingSize(for: bounds.size, maxDimension: 640)
+        // Scale the reader's frames before depth estimation, without a separate 720p encode.
+        let packed = source.layout == .sideBySide
+        let eyeBounds = CGSize(width: packed ? bounds.width / 2 : bounds.width, height: bounds.height)
+        let size = Self.eyeSize(for: eyeBounds)
         let frameRate = min(fps.isFinite && fps > 0 ? Double(fps) : 24, 24)
-        let upright = transform.concatenating(.init(translationX: -bounds.minX, y: -bounds.minY))
-        let scaled = upright.concatenating(.init(scaleX: size.width / bounds.width, y: size.height / bounds.height))
+        guard startSeconds.isFinite, startSeconds >= 0, startSeconds < duration.seconds else {
+            throw StereoPipelineError.mediaDecodingFailed
+        }
+        let sourceStart = CMTime(seconds: startSeconds, preferredTimescale: 60000)
         let reader = try AVAssetReader(asset: asset)
-        let videoOutput = AVAssetReaderVideoCompositionOutput(videoTracks: [track], videoSettings: [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
-        ])
-        videoOutput.videoComposition = VideoProcessor.videoComposition(track: track, duration: duration,
-            frameRate: frameRate, renderSize: size, transform: scaled)
-        videoOutput.alwaysCopiesSampleData = false
+        reader.timeRange = CMTimeRange(start: sourceStart, end: duration)
+        let videoOutput: AVAssetReaderOutput
+        if case let .spatial(layerIDs) = source.layout {
+            guard VTIsStereoMVHEVCDecodeSupported() else { throw StereoPipelineError.spatialPlaybackUnavailable }
+            videoOutput = SpatialMediaConverter.makeLayerReaderOutput(track: track, layerIDs: layerIDs)
+        } else {
+            let renderSize = CGSize(width: packed ? size.width * 2 : size.width, height: size.height)
+            let upright = transform.concatenating(.init(translationX: -bounds.minX, y: -bounds.minY))
+            let scaled = upright.concatenating(.init(scaleX: renderSize.width / bounds.width, y: renderSize.height / bounds.height))
+            let output = AVAssetReaderVideoCompositionOutput(videoTracks: [track], videoSettings: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+            ])
+            output.videoComposition = VideoProcessor.videoComposition(track: track, duration: duration,
+                frameRate: frameRate, renderSize: renderSize, transform: scaled)
+            output.alwaysCopiesSampleData = false
+            videoOutput = output
+        }
         guard reader.canAdd(videoOutput) else { throw StereoPipelineError.readerSetupFailed }
         reader.add(videoOutput)
 
@@ -91,14 +114,19 @@ final class LiveWebEncoder: NSObject, AVAssetWriterDelegate {
         writer.initialSegmentStartTime = .zero
         writer.delegate = self
         let width = Int(size.width) * 2
-        let height = StereoFocusDots.outputHeight(width: width, height: Int(size.height), enabled: source.options.focusDotsEnabled)
+        let height = StereoFocusDots.outputHeight(width: width, height: Int(size.height), enabled: !packed && source.options.focusDotsEnabled)
         let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height,
             AVVideoCompressionPropertiesKey: [
                 AVVideoAverageBitRateKey: 3_000_000, AVVideoAllowFrameReorderingKey: false,
+                AVVideoExpectedSourceFrameRateKey: frameRate,
+                AVVideoProfileLevelKey: AVVideoProfileLevelH264Main41,
+                AVVideoMaxKeyFrameIntervalKey: max(1, Int(frameRate.rounded())),
                 AVVideoMaxKeyFrameIntervalDurationKey: 1
             ]
         ])
+        videoInput.preferredMediaChunkDuration = CMTime(value: 1, timescale: 2)
+        videoInput.expectsMediaDataInRealTime = true
         guard writer.canAdd(videoInput) else { throw StereoPipelineError.writerSetupFailed }
         writer.add(videoInput)
 
@@ -112,6 +140,8 @@ final class LiveWebEncoder: NSObject, AVAssetWriterDelegate {
                 AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 48_000, AVNumberOfChannelsKey: 2,
                 AVEncoderBitRateKey: 128_000
             ])
+            input.preferredMediaChunkDuration = CMTime(value: 1, timescale: 2)
+            input.expectsMediaDataInRealTime = true
             guard reader.canAdd(output), writer.canAdd(input) else { throw StereoPipelineError.writerSetupFailed }
             reader.add(output)
             writer.add(input)
@@ -128,17 +158,18 @@ final class LiveWebEncoder: NSObject, AVAssetWriterDelegate {
         writer.startSession(atSourceTime: .zero)
 
         // The depth model can be shared with the phone UI. Each viewer gets its own renderer and temporal history.
-        let processor = VideoProcessor(depthEstimator: source.depthEstimator,
-                                       renderer: StereoRenderer(depthEstimator: source.depthEstimator))
-        let state = VideoProcessor.FrameState()
+        let renderer = StereoRenderer(depthEstimator: source.depthEstimator)
+        let temporal = StereoRenderer.VideoTemporalSession()
+        let depth = LiveVideoDepth(estimator: source.depthEstimator, options: source.options)
+        defer { Task { await depth.cancel() } }
         let clock = ContinuousClock()
         let start = clock.now
-        var nextFrameTime = 0.0
-        var estimatedRenderSeconds = 0.0
-        var hasRendered = false
+        var nextSpatialTime = startSeconds
         let frameStep = 1 / frameRate
         var videoDone = false
         var audioDone = audio == nil
+        var videoTime = CMTime.zero
+        var audioTime = CMTime.zero
         while !videoDone || !audioDone {
             try Task.checkCancellation()
             guard writer.status == .writing else { throw writer.error ?? StereoPipelineError.exportFailed }
@@ -150,51 +181,82 @@ final class LiveWebEncoder: NSObject, AVAssetWriterDelegate {
             var advanced = false
             if !videoDone, videoInput.isReadyForMoreMediaData {
                 if let sample = videoOutput.copyNextSampleBuffer() {
-                    guard let pixels = CMSampleBufferGetImageBuffer(sample) else { throw StereoPipelineError.mediaDecodingFailed }
                     let pts = CMSampleBufferGetPresentationTimeStamp(sample)
-                    // The browser may eagerly read the entire HTTP response. Stay just ahead of playback.
-                    try await clock.sleep(until: start.advanced(by: .seconds(max(0, pts.seconds - 2))))
-                    let remaining = CMTimeSubtract(duration, pts)
-                    let lastFrames = remaining.seconds <= 2 * frameStep + 0.0001
-                    if pts.seconds + frameStep * 0.25 >= nextFrameTime || lastFrames {
-                        let renderStart = ProcessInfo.processInfo.systemUptime
-                        let sbs = try await processor.renderFrame(pixels, strength: source.strength, options: source.options, state: state)
-                        let inputDuration = CMSampleBufferGetDuration(sample)
-                        let step = inputDuration.isNumeric && inputDuration > .zero
-                            ? inputDuration : CMTime(seconds: frameStep, preferredTimescale: 60_000)
-                        let timed = try Self.videoSample(sbs, at: pts, duration: CMTimeMinimum(step, remaining))
-                        guard videoInput.append(timed) else { throw writer.error ?? StereoPipelineError.writerAppendFailed }
-                        // On slower devices, sample fewer pictures while retaining source timestamps and continuous audio.
-                        // Exclude the first inference, which may pay the one-off model loading cost.
-                        if hasRendered {
-                            let cost = ProcessInfo.processInfo.systemUptime - renderStart
-                            estimatedRenderSeconds = estimatedRenderSeconds == 0 ? cost : estimatedRenderSeconds * 0.8 + cost * 0.2
-                        }
-                        hasRendered = true
-                        let spacing = max(frameStep, min(1.0, estimatedRenderSeconds * 1.15))
-                        nextFrameTime = max(nextFrameTime, pts.seconds - frameStep * 0.75) + spacing
+                    videoTime = pts
+                    if case .spatial = source.layout {
+                        // Tagged buffers arrive at the native capture rate; the composition handles this for flat inputs.
+                        if pts.seconds + 0.0001 < nextSpatialTime { continue }
+                        nextSpatialTime = (floor(pts.seconds * frameRate + 0.001) + 1) / frameRate
                     }
+                    // The browser may eagerly read the entire HTTP response. Stay just ahead of playback.
+                    try await clock.sleep(until: start.advanced(by: .seconds(max(0, pts.seconds - startSeconds - 2))))
+                    let remaining = CMTimeSubtract(duration, pts)
+                    let sbs: CVPixelBuffer
+                    switch source.layout {
+                    case .spatial:
+                        guard let buffers = sample.taggedBuffers else { throw StereoPipelineError.spatialViewsUnavailable }
+                        sbs = try SpatialMediaConverter.previewFrame(from: buffers, transform: transform,
+                            focusDotsEnabled: source.options.focusDotsEnabled, targetSize: size)
+                    case .sideBySide:
+                        guard let pixels = CMSampleBufferGetImageBuffer(sample) else { throw StereoPipelineError.mediaDecodingFailed }
+                        sbs = pixels
+                    case .mono:
+                        guard let pixels = CMSampleBufferGetImageBuffer(sample) else { throw StereoPipelineError.mediaDecodingFailed }
+                        let map = try await depth.map(for: pixels)
+                        let stereo = try renderer.makeLiveVideoFrame(from: pixels, rawDepth: map, strength: source.strength,
+                                                                    options: source.options, session: temporal)
+                        sbs = try StereoFocusDots.addingIfEnabled(to: stereo, enabled: source.options.focusDotsEnabled)
+                    }
+                    let inputDuration = CMSampleBufferGetDuration(sample)
+                    let step = inputDuration.isNumeric && inputDuration > .zero
+                        ? inputDuration : CMTime(seconds: frameStep, preferredTimescale: 60_000)
+                    let timed = try Self.videoSample(sbs, at: pts - sourceStart, duration: CMTimeMinimum(step, remaining))
+                    guard videoInput.append(timed) else { throw writer.error ?? StereoPipelineError.writerAppendFailed }
                 } else {
                     videoInput.markAsFinished()
                     videoDone = true
                 }
                 advanced = true
             }
-            if let audio, !audioDone, audio.input.isReadyForMoreMediaData {
-                if let sample = audio.output.copyNextSampleBuffer() {
-                    guard audio.input.append(sample) else { throw writer.error ?? StereoPipelineError.writerAppendFailed }
-                } else {
-                    audio.input.markAsFinished()
-                    audioDone = true
+            // MP4 fragments need both tracks. One audio buffer per picture leaves audio
+            // seconds behind on low-frame-rate videos and can hold the first fragment until EOF.
+            if let audio {
+                while !audioDone, audio.input.isReadyForMoreMediaData, videoDone || audioTime <= videoTime {
+                    try Task.checkCancellation()
+                    advanced = true
+                    guard let sample = audio.output.copyNextSampleBuffer() else {
+                        audio.input.markAsFinished()
+                        audioDone = true
+                        break
+                    }
+                    let timed = sourceStart == .zero ? sample : try Self.rebasePCM(sample, from: sourceStart)
+                    guard audio.input.append(timed) else { throw writer.error ?? StereoPipelineError.writerAppendFailed }
+                    audioTime = CMSampleBufferGetPresentationTimeStamp(sample) + CMSampleBufferGetDuration(sample)
                 }
-                advanced = true
             }
             if !advanced { try await Task.sleep(for: .milliseconds(4)) }
         }
         guard reader.status == .completed else { throw reader.error ?? StereoPipelineError.mediaDecodingFailed }
-        writer.endSession(atSourceTime: duration)
+        writer.endSession(atSourceTime: duration - sourceStart)
         await writer.finishWriting()
         guard writer.status == .completed else { throw writer.error ?? StereoPipelineError.exportFailed }
+    }
+
+    // MSE reads the fragment decode times directly. An AVAssetWriter session offset
+    // alone leaves those times on the original clock even when AVPlayer reports a zero-based asset.
+    private static func rebasePCM(_ sample: CMSampleBuffer, from start: CMTime) throws -> CMSampleBuffer {
+        var timing = CMSampleTimingInfo()
+        guard CMSampleBufferGetSampleTimingInfo(sample, at: 0, timingInfoOut: &timing) == noErr else {
+            throw StereoPipelineError.mediaDecodingFailed
+        }
+        timing.presentationTimeStamp = timing.presentationTimeStamp - start
+        if timing.decodeTimeStamp.isNumeric { timing.decodeTimeStamp = timing.decodeTimeStamp - start }
+        var result: CMSampleBuffer?
+        guard CMSampleBufferCreateCopyWithNewTiming(allocator: kCFAllocatorDefault, sampleBuffer: sample,
+            sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleBufferOut: &result) == noErr, let result else {
+            throw StereoPipelineError.writerAppendFailed
+        }
+        return result
     }
 
     // A pixel-buffer adaptor only records the PTS. After a dropped frame the writer can
@@ -214,4 +276,43 @@ final class LiveWebEncoder: NSObject, AVAssetWriterDelegate {
         }
         return sample
     }
+}
+
+// Keep one depth prediction in flight. Each new colour frame can use the latest map
+// while the model works, without building an inference backlog or freezing motion.
+private actor LiveVideoDepth {
+    let estimator: DepthEstimator
+    let options: Stereo3DOptions
+    private var latest: RawDepthMap?
+    private var refresh: Task<Void, Never>?
+    private var frameIndex = 0
+
+    init(estimator: DepthEstimator, options: Stereo3DOptions) {
+        self.estimator = estimator
+        self.options = options
+    }
+
+    func map(for frame: CVPixelBuffer) async throws -> RawDepthMap {
+        defer { frameIndex += 1 }
+        guard let latest else {
+            let first = try await estimator.predictRawDepth(pixelBuffer: frame, model: options.depthModel, quality: options.depthQuality)
+            try Task.checkCancellation()
+            self.latest = first
+            return first
+        }
+        if refresh == nil && frameIndex.isMultiple(of: options.videoDepthCadence.rawValue) {
+            refresh = Task {
+                defer { refresh = nil }
+                if let prediction = try? await estimator.predictRawDepth(pixelBuffer: frame, model: options.depthModel, quality: options.depthQuality),
+                   !Task.isCancelled {
+                    self.latest = options.videoDepthSmoothing > 0
+                        ? VideoProcessor.blendRawDepth(previous: latest, current: prediction, alpha: options.videoDepthSmoothing)
+                        : prediction
+                }
+            }
+        }
+        return latest
+    }
+
+    func cancel() { refresh?.cancel() }
 }

@@ -1,48 +1,53 @@
 import AVFoundation
+import ImageIO
 import Photos
 import UIKit
+import WebKit
 import UniformTypeIdentifiers
 import XCTest
 @testable import StereoShift
 
 final class PhotoWebShareTests: XCTestCase {
-    private func share(_ source: PhotoWebShare.Source) -> PhotoWebShare {
-        PhotoWebShare(source: source, depthEstimator: DepthEstimator(), strength: 0.8, options: Stereo3DOptions())
+    private func share() -> PhotoWebShare {
+        PhotoWebShare(depthEstimator: DepthEstimator(), strength: 0.8, options: Stereo3DOptions())
     }
 
     func testLibraryRequiresFullOrLimitedConsent() {
         for denied in [PHAuthorizationStatus.notDetermined, .denied, .restricted] {
             XCTAssertFalse(PhotoWebShare.permitsBrowsing(denied))
-            XCTAssertFalse(share(.library(denied)).isAvailable)
         }
         XCTAssertTrue(PhotoWebShare.permitsBrowsing(.limited))
         XCTAssertTrue(PhotoWebShare.permitsBrowsing(.authorized))
-        XCTAssertFalse(share(.selected([])).isAvailable)
     }
 
-    func testLibraryUsesPhotosAuthorisationAndResolvesPermittedVideo() async throws {
-        let permission = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-        try XCTSkipUnless(PhotoWebShare.permitsBrowsing(permission), "Requires a seeded, authorised simulator Photos library")
-        let library = share(.library(permission))
-        let page = library.page(offset: 0, limit: 20, canPlayVideo: true)
-        let movie = try XCTUnwrap(page.items.first { $0.live })
-        let token = try XCTUnwrap(UUID(uuidString: String(movie.mediaPath.dropFirst("/media/".count))))
-        let item = try XCTUnwrap(library.item(token))
-        let thumb = try await library.response(for: item, thumbnail: true)
-        XCTAssertGreaterThan(thumb.length, 0)
-        let video = try await library.response(for: item, thumbnail: false)
-        let asset = try XCTUnwrap(video.liveVideo?.asset)
-        let tracks = try await asset.loadTracks(withMediaType: .video)
-        XCTAssertFalse(tracks.isEmpty)
-        let otherConsent: PHAuthorizationStatus = permission == .limited ? .authorized : .limited
-        XCTAssertFalse(share(.library(otherConsent)).isAvailable)
-        XCTAssertNil(share(.library(permission)).item(token))
+    func testPackedPreviewBoundsEachEyeAndKeepsSmallerSources() {
+        let limit = PhotoWebShare.previewEyeLimit
+        XCTAssertEqual(PhotoWebShare.previewPixelLimit(for: CGSize(width: 6000, height: 2000), eyeLimit: limit, packed: true), 4096)
+        XCTAssertEqual(PhotoWebShare.previewPixelLimit(for: CGSize(width: 3000, height: 4000), eyeLimit: limit, packed: true), 2048)
+        XCTAssertEqual(PhotoWebShare.previewPixelLimit(for: CGSize(width: 3000, height: 2000), eyeLimit: limit, packed: true), 3000)
+    }
+
+    func testPortraitCameraHEICProducesOrientedStereoPreview() async throws {
+        let width = 4032, height = 3024
+        let context = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        context.setFillColor(UIColor.systemBlue.cgColor)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        context.setFillColor(UIColor.orange.cgColor)
+        context.fill(CGRect(x: 0, y: 0, width: width / 3, height: height / 2))
+        let photo = try XCTUnwrap(context.makeImage())
+        let bytes = NSMutableData()
+        let writer = try XCTUnwrap(CGImageDestinationCreateWithData(bytes, UTType.heic.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(writer, photo, [kCGImagePropertyOrientation: 6] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(writer))
+        let preview = try await share().previewImage(data: bytes as Data, filename: "IMG_0123.HEIC", spatial: false, input: .auto)
+        XCTAssertEqual(preview.width, 3072)
+        XCTAssertEqual(preview.height, 2048)
     }
 
     @MainActor
-    func testSelectedShareHTTPIsScopedAndVideoRequiresPayment() async throws {
+    func testBothWebSourcesStayIndependentAndRespectPhotosAccess() async throws {
         let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "live-preview-portrait", withExtension: "mp4"))
-        let movie = NSItemProvider(contentsOf: url)!
         let frame = try await AVAssetImageGenerator(asset: AVURLAsset(url: url)).image(at: .zero).image
         let jpeg = try AppGalleryLibrary.jpegData(for: frame)
         let imageURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".jpg")
@@ -53,16 +58,24 @@ final class PhotoWebShareTests: XCTestCase {
             try? FileManager.default.removeItem(at: saved.url)
             if let thumbnail = saved.thumbnailURL { try? FileManager.default.removeItem(at: thumbnail) }
         }
-        let selected = share(.selected([NSItemProvider(contentsOf: imageURL)!, movie]))
+        let library = share()
         let ready = expectation(description: "Loopback listener")
         var port: UInt16 = 0
         var originKey = ""
+        let defaults = UserDefaults(suiteName: UUID().uuidString)!
         let server = GalleryWebServer(runTunnel: { newPort, key, _ in
             await MainActor.run { port = newPort; originKey = key; ready.fulfill() }
             try await Task.sleep(for: .seconds(180))
-        }, localAddress: { nil })
-        let access = SubscriptionManager(productIDs: [], userDefaults: UserDefaults(suiteName: UUID().uuidString)!)
-        XCTAssertTrue(server.startPhotos(selected, access: access))
+        }, localAddress: { nil }, photoPreferences: defaults)
+        server.startGallery(photos: library)
+        XCTAssertFalse(server.isRunning)
+        XCTAssertFalse(server.offersPhotoLibrary)
+        server.enablePublicLink()
+        XCTAssertEqual(server.publicLink, .off)
+        server.updateWebShareAccess(true)
+        server.startGallery(photos: library)
+        XCTAssertEqual(server.publicLink, .off)
+        server.enablePublicLink()
         defer { server.stop() }
         await fulfillment(of: [ready], timeout: 10)
         let client = URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
@@ -81,47 +94,154 @@ final class PhotoWebShareTests: XCTestCase {
         XCTAssertEqual(locked.statusCode, 302)
         let (_, login) = try await get("/session-auth?pin=" + server.accessPIN)
         cookie = try XCTUnwrap(login.value(forHTTPHeaderField: "Set-Cookie")?.components(separatedBy: ";").first)
-        func page(_ offset: Int) async throws -> [String: Any] {
-            let (data, _) = try await get("/api/items?offset=\(offset)&limit=1")
+        func page(_ source: String) async throws -> [String: Any] {
+            let (data, response) = try await get("/api/items?source=" + source)
+            XCTAssertEqual(response.statusCode, 200)
             return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         }
-        let first = try await page(0)
-        XCTAssertEqual(first["photos"] as? Bool, true)
-        XCTAssertEqual(first["hasMore"] as? Bool, true)
-        let photo = try XCTUnwrap((first["items"] as? [[String: Any]])?.first)
-        let photoPath = try XCTUnwrap(photo["mediaPath"] as? String)
-        let (sbs, photoResponse) = try await get(photoPath)
-        XCTAssertEqual(photoResponse.mimeType, "image/jpeg")
-        let decoded = try XCTUnwrap(UIImage(data: sbs)?.cgImage)
-        XCTAssertEqual(decoded.width, 2 * frame.width)
-        XCTAssertEqual(decoded.height, frame.height)
-        let second = try await page(1)
-        XCTAssertEqual(second["hasMore"] as? Bool, false)
-        let video = try XCTUnwrap((second["items"] as? [[String: Any]])?.first)
-        XCTAssertEqual(video["locked"] as? Bool, true)
-        let videoPath = try XCTUnwrap(video["mediaPath"] as? String)
-        let thumbPath = try XCTUnwrap(video["thumbnailPath"] as? String)
-        let (thumb, _) = try await get(thumbPath)
-        XCTAssertNotNil(UIImage(data: thumb))
-        let (_, unpaid) = try await get(videoPath)
-        XCTAssertEqual(unpaid.statusCode, 403)
-        let (_, otherMedia) = try await get("/media/" + saved.id)
-        XCTAssertEqual(otherMedia.statusCode, 404)
-        let (_, otherStream) = try await get("/live/\(UUID()).mp4")
-        XCTAssertEqual(otherStream.statusCode, 404)
-        server.updateVideoAccess(true)
-        let (bytes, stream) = try await get(videoPath)
-        XCTAssertEqual(stream.mimeType, "video/mp4")
-        XCTAssertNotNil(bytes.range(of: Data("moof".utf8)))
-        server.updateVideoAccess(false)
-        let (_, revoked) = try await get(videoPath, "HEAD")
-        XCTAssertEqual(revoked.statusCode, 403)
+        let originalPIN = server.accessPIN
+        server.updateWebShareAccess(nil)
+        XCTAssertTrue(server.isRunning)
+        let (_, withheld) = try await get("/api/items")
+        XCTAssertEqual(withheld.statusCode, 503)
+        server.updateWebShareAccess(true)
+        XCTAssertEqual(server.accessPIN, originalPIN)
+        let (_, resumed) = try await get("/api/items")
+        XCTAssertEqual(resumed.statusCode, 200)
+        let (html, _) = try await get("/?source=photos")
+        let pageHTML = String(decoding: html, as: UTF8.self)
+        XCTAssertTrue(pageHTML.contains("href=\"/?source=photos\" aria-current=\"page\""))
+        XCTAssertTrue(pageHTML.contains("href=\"/\""))
+        let gallery = try await page("gallery")
+        XCTAssertEqual(gallery["photos"] as? Bool, false)
+        let entries = try XCTUnwrap(gallery["items"] as? [[String: Any]])
+        let savedItem = try XCTUnwrap(entries.first { $0["id"] as? String == saved.id })
+        let galleryVideos = try await page("gallery&kind=video")
+        let videos = try XCTUnwrap(galleryVideos["items"] as? [[String: Any]])
+        XCTAssertTrue(videos.allSatisfy { $0["type"] as? String == "video" })
+        let filteredGallery = try await page("gallery&kind=image")
+        XCTAssertTrue((filteredGallery["items"] as? [[String: Any]])?.contains { $0["id"] as? String == saved.id } == true)
+        let savedPath = try XCTUnwrap(savedItem["mediaPath"] as? String)
+        let (savedBytes, _) = try await get(savedPath)
+        XCTAssertNotNil(UIImage(data: savedBytes))
+
+        let (compactBytes, compactResponse) = try await get(savedPath + "?preview=compact")
+        XCTAssertEqual(compactResponse.mimeType, "image/jpeg")
+        let compactImage = try XCTUnwrap(UIImage(data: compactBytes)?.cgImage)
+        XCTAssertLessThanOrEqual(max(compactImage.width, compactImage.height), 1280)
+        XCTAssertEqual(Double(compactImage.width) / Double(compactImage.height),
+                       Double(frame.width) / Double(frame.height), accuracy: 0.01)
+
+        func verifyGalleryHEIC(_ input: URL) async throws -> Data {
+            let entry = try await AppGalleryLibrary().saveMedia(at: input, type: .image)
+            defer {
+                try? FileManager.default.removeItem(at: entry.url)
+                if let cover = entry.thumbnailURL { try? FileManager.default.removeItem(at: cover) }
+            }
+            let path = "/media/" + entry.id
+            let (_, head) = try await get(path, "HEAD")
+            XCTAssertEqual(head.mimeType, "image/jpeg")
+            let (bytes, response) = try await get(path)
+            XCTAssertEqual(response.statusCode, 200)
+            XCTAssertEqual(response.mimeType, "image/jpeg")
+            let decoded = try XCTUnwrap(CGImageSourceCreateWithData(bytes as CFData, nil))
+            XCTAssertEqual(CGImageSourceGetType(decoded) as String?, UTType.jpeg.identifier)
+            return bytes
+        }
+        let stereoHEIC = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "web-stereo-photo", withExtension: "heic"))
+        let stereoPreview = try await verifyGalleryHEIC(stereoHEIC)
+        XCTAssertEqual(UIImage(data: stereoPreview)?.cgImage?.width, 512)
+
+        if library.isAvailable {
+            let system = try await page("photos")
+            XCTAssertEqual(system["photos"] as? Bool, true)
+            let assets = try XCTUnwrap(system["items"] as? [[String: Any]])
+            for kind in ["image", "video"] {
+                let filtered = try await page("photos&kind=" + kind + "&limit=1")
+                let kinds = try XCTUnwrap(filtered["items"] as? [[String: Any]]).compactMap { $0["type"] as? String }
+                XCTAssertEqual(kinds, [kind])
+            }
+            let filename = ProcessInfo.processInfo.environment["STEREOSHIFT_TEST_CAMERA_FILENAME"]
+            let photo = try XCTUnwrap(assets.first { entry in
+                guard entry["type"] as? String == "image" else { return false }
+                guard let filename else { return true }
+                guard let path = entry["mediaPath"] as? String, let id = UUID(uuidString: (path as NSString).lastPathComponent),
+                      let asset = library.item(id) else { return false }
+                return PHAssetResource.assetResources(for: asset).contains { $0.originalFilename == filename }
+            })
+            let photoPath = try XCTUnwrap(photo["mediaPath"] as? String)
+            XCTAssertTrue(photoPath.hasPrefix("/photos/media/"))
+            let (preview, photoResponse) = try await get(photoPath + "?layout=auto")
+            XCTAssertEqual(photoResponse.statusCode, 200)
+            XCTAssertEqual(photoResponse.mimeType, "image/jpeg")
+            let browser = WKWebView()
+            let dimensions = try await browser.callAsyncJavaScript("""
+                const img = new Image();
+                img.src = 'data:image/jpeg;base64,' + bytes;
+                await img.decode();
+                return [img.naturalWidth,img.naturalHeight];
+                """, arguments: ["bytes": preview.base64EncodedString()], in: nil, contentWorld: .page)
+            let size = try XCTUnwrap(dimensions as? [Int])
+            XCTAssertGreaterThan(size[0], 0)
+            if let filename {
+                print("Camera fixture \(filename): HTTP \(photoResponse.statusCode), \(preview.count) bytes, decoded \(size), spatial=\(photo["spatial"] ?? false)")
+            }
+            if filename != nil {
+                let compact = try await get(photoPath + "?layout=auto&preview=compact")
+                let small = try XCTUnwrap(UIImage(data: compact.0)?.cgImage)
+                XCTAssertLessThan(small.width, size[0])
+                let assetID = try XCTUnwrap(UUID(uuidString: (photoPath as NSString).lastPathComponent))
+                let asset = try XCTUnwrap(library.item(assetID))
+                let original = try XCTUnwrap(PHAssetResource.assetResources(for: asset).first { $0.type == .photo })
+                if let format = UTType(original.uniformTypeIdentifier), format == .heic || format == .heif {
+                    // Exercise older imports with a mismatched extension as well as the Photos route.
+                    let input = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".jpg")
+                    defer { try? FileManager.default.removeItem(at: input) }
+                    try await PHAssetResourceManager.default().writeData(for: original, toFile: input, options: nil)
+                    let fromGallery = try await verifyGalleryHEIC(input)
+                    XCTAssertEqual(UIImage(data: fromGallery)?.cgImage?.width, size[0])
+                }
+            }
+            let video = try XCTUnwrap(assets.first { $0["type"] as? String == "video" })
+            let videoPath = try XCTUnwrap(video["mediaPath"] as? String)
+            let id = try XCTUnwrap(UUID(uuidString: (photoPath as NSString).lastPathComponent))
+            let local = try XCTUnwrap(library.item(id)?.localIdentifier)
+            server.setSharedPhotoIDs([local])
+            let selection = try await page("photos")
+            let selected = try XCTUnwrap(selection["items"] as? [[String: Any]])
+            XCTAssertEqual(selected.compactMap { $0["mediaPath"] as? String }, [photoPath])
+            let (_, unavailable) = try await get(videoPath, "HEAD")
+            XCTAssertEqual(unavailable.statusCode, 404)
+            let reopened = GalleryWebServer(runTunnel: { _, _, _ in }, localAddress: { nil }, photoPreferences: defaults)
+            XCTAssertEqual(reopened.sharedPhotoIDs, [local])
+            server.setSharedPhotoIDs([])
+            let empty = try await page("photos")
+            XCTAssertEqual((empty["items"] as? [[String: Any]])?.count, 0)
+            let (_, removed) = try await get(photoPath)
+            XCTAssertEqual(removed.statusCode, 404)
+            server.setSharedPhotoIDs(nil)
+            let duration = try XCTUnwrap(video["duration"] as? Double)
+            XCTAssertGreaterThan(duration, 0)
+            let (movie, paid) = try await get(videoPath + "?start=" + String(max(0, duration - 3)))
+            XCTAssertEqual(paid.mimeType, "video/mp4")
+            XCTAssertNotNil(movie.range(of: Data("moof".utf8)))
+        } else {
+            let (_, denied) = try await get("/api/items?source=photos")
+            XCTAssertEqual(denied.statusCode, 403)
+            let (_, savedResponse) = try await get(savedPath)
+            XCTAssertEqual(savedResponse.statusCode, 200)
+        }
         server.resetAccessPIN()
-        let (_, oldCookie) = try await get(photoPath)
-        XCTAssertEqual(oldCookie.statusCode, 302)
-        let newShare = share(.selected([movie]))
-        let oldID = try XCTUnwrap(UUID(uuidString: String(videoPath.dropFirst("/media/".count))))
-        XCTAssertNil(newShare.item(oldID))
+        let (_, expired) = try await get("/api/items?source=photos")
+        XCTAssertEqual(expired.statusCode, 302)
+        server.updateWebShareAccess(false)
+        XCTAssertFalse(server.isRunning)
+        XCTAssertNil(server.hostAddress)
+        XCTAssertEqual(server.publicLink, .off)
+        do {
+            _ = try await get(savedPath)
+            XCTFail("The old URL served a response after access ended")
+        } catch is URLError {}
     }
 
     private final class NoRedirect: NSObject, URLSessionTaskDelegate {

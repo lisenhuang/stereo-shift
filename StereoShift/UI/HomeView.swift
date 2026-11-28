@@ -100,7 +100,7 @@ struct HomeView: View {
                                     showVideoSubscriptionSheet = true
                                 },
                                 onShareLiveVideo: { video in
-                                    galleryWebServer.shareLiveVideo(video, access: subscriptionManager)
+                                    galleryWebServer.shareLiveVideo(video)
                                     navigationPath.append(Destination.gallery)
                                 },
                                 onGenerated: {
@@ -223,13 +223,14 @@ struct HomeView: View {
                 }
             }
         }
-        .onReceive(subscriptionManager.$canAccessVideo) { hasAccess in
-            galleryWebServer.updateVideoAccess(hasAccess)
+        .onReceive(subscriptionManager.$canUseWebShare) { access in
+            galleryWebServer.updateWebShareAccess(access)
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background {
                 restoreLocalShareOnActivation = galleryWebServer.isRunning
             } else if phase == .active {
+                Task { await subscriptionManager.refreshEntitlements() }
                 galleryWebServer.refreshPhotoAccess()
                 if restoreLocalShareOnActivation {
                     restoreLocalShareOnActivation = false

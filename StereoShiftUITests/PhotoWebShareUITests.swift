@@ -3,33 +3,27 @@ import XCTest
 
 final class PhotoWebShareUITests: XCTestCase {
     @MainActor
-    func testChoosingPhotosRequiresAnExplicitScopeEachSession() {
-        continueAfterFailure = false
+    func testStartSharingWithoutChoosingASourceOnThePhone() async throws {
         let app = XCUIApplication()
         app.launchArguments = ["-appLanguage", "english", "-AppleLanguages", "(en)", "-AppleLocale", "en_NZ"]
+        _ = try await webShareStore(app: app, purchase: "lifetime")
         app.launch()
         app.buttons["Gallery"].tap()
         app.buttons["Start Network Share"].tap()
-        let start = app.buttons["confirmWebShare"]
-        XCTAssertTrue(start.waitForExistence(timeout: 10))
-        XCTAssertTrue(start.isEnabled)
-
-        func option(_ label: String) -> XCUIElement {
-            app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", label)).firstMatch
-        }
-        option("iPhone Photos").tap()
-        XCTAssertFalse(start.isEnabled)
-        XCTAssertFalse(option("Allow Library Access").exists)
-        option("Browse My Library on Quest").tap()
-        let alreadyAllowed = option("Full library access").exists || option("Limited access").exists
-        XCTAssertEqual(start.isEnabled, alreadyAllowed)
-        app.buttons["Cancel"].tap()
-
-        XCTAssertFalse(app.buttons["Stop Web Share"].exists)
-        app.buttons["Start Network Share"].tap()
-        XCTAssertTrue(start.waitForExistence(timeout: 5))
-        XCTAssertTrue(start.isEnabled)
-        XCTAssertFalse(option("Browse My Library on Quest").exists)
+        let stop = app.buttons["Stop Web Share"]
+        XCTAssertTrue(stop.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["confirmWebShare"].exists)
+        let enable = app.buttons["Enable Public Link"]
+        XCTAssertTrue(enable.exists)
+        enable.tap()
+        let confirmation = app.alerts["Enable public link?"]
+        XCTAssertTrue(confirmation.waitForExistence(timeout: 3))
+        XCTAssertTrue(confirmation.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "4-digit PIN")).firstMatch.exists)
+        confirmation.buttons["Cancel"].tap()
+        XCTAssertTrue(enable.exists)
+        XCTAssertFalse(app.buttons["Show public link QR code"].exists)
+        stop.tap()
+        XCTAssertTrue(app.buttons["Start Network Share"].exists)
     }
 
     @MainActor
@@ -40,15 +34,12 @@ final class PhotoWebShareUITests: XCTestCase {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = ["-appLanguage", "english", "-AppleLanguages", "(en)", "-AppleLocale", "en_NZ"]
+        _ = try await webShareStore(app: app, purchase: "lifetime")
         app.launch()
         defer { app.terminate() }
         app.buttons["Gallery"].tap()
         app.buttons["Start Network Share"].tap()
-        func option(_ label: String) -> XCUIElement {
-            app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", label)).firstMatch
-        }
-        option("iPhone Photos").tap()
-        option("Browse My Library on Quest").tap()
+        app.buttons["manageSharedPhotos"].tap()
         let access = app.buttons["Allow Library Access"]
         if access.exists {
             access.tap()
@@ -58,9 +49,20 @@ final class PhotoWebShareUITests: XCTestCase {
             XCTAssertTrue(allow.waitForExistence(timeout: 15), system.debugDescription)
             allow.tap()
         }
-        XCTAssertTrue(option("Full library access").waitForExistence(timeout: 15), app.debugDescription)
-        app.buttons["confirmWebShare"].tap()
-        XCTAssertTrue(option("Sharing your Photos library").waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Full library access"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["Open Settings"].exists)
+        app.buttons["Done"].tap()
+        app.buttons["manageSharedPhotos"].tap()
+        func scope(_ label: String) -> XCUIElement {
+            app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", label)).firstMatch
+        }
+        scope("Selected photos and videos").tap()
+        XCTAssertTrue(app.buttons["Choose Photos & Videos"].exists)
+        app.buttons["Done"].tap()
+        app.buttons["manageSharedPhotos"].tap()
+        XCTAssertTrue(app.buttons["Choose Photos & Videos"].exists)
+        scope("All allowed photos and videos").tap()
+        app.buttons["Done"].tap()
         let qr = app.buttons["Show QR Code"]
         XCTAssertTrue(qr.waitForExistence(timeout: 15), app.debugDescription)
         qr.tap()
@@ -74,7 +76,7 @@ final class PhotoWebShareUITests: XCTestCase {
                                 delegate: GalleryTestTrust(host: host, fingerprint: fingerprint), delegateQueue: nil)
         defer { client.invalidateAndCancel() }
         _ = try await client.data(from: XCTUnwrap(URL(string: "session-auth?pin=" + pin, relativeTo: base)))
-        let (list, _) = try await client.data(from: base.appendingPathComponent("api/items"))
+        let (list, _) = try await client.data(from: XCTUnwrap(URL(string: "api/items?source=photos", relativeTo: base)))
         let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: list) as? [String: Any])
         XCTAssertEqual(payload["photos"] as? Bool, true)
         let movie = try XCTUnwrap((payload["items"] as? [[String: Any]])?.first { $0["type"] as? String == "video" })

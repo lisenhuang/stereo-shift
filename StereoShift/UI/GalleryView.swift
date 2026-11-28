@@ -14,7 +14,6 @@ struct GalleryView: View {
     let depthEstimator: DepthEstimator
     let webStrength: Float
     let webOptions: Stereo3DOptions
-    @State private var choosingWebSource = false
     @State private var selectedItem: GalleryItem?
     @State private var isSelecting = false
     @State private var selectedItemIDs: Set<String> = []
@@ -29,6 +28,7 @@ struct GalleryView: View {
     @State private var showVideoSubscriptionSheet = false
     @State private var errorMessage: String?
     @State private var visibleItemCount = 0
+    @State private var confirmPublicLink = false
     @State private var webShareQR: WebShareQR?
     private enum WebShareQR: String, Identifiable {
         case local, publicLink
@@ -185,10 +185,6 @@ struct GalleryView: View {
         .sheet(item: $selectedItem) { item in
             GalleryItemDetailView(item: item, galleryLibrary: galleryLibrary, subscriptionManager: subscriptionManager)
         }
-        .sheet(isPresented: $choosingWebSource) {
-            WebShareSourceView(webServer: webServer, access: subscriptionManager, depthEstimator: depthEstimator,
-                               strength: webStrength, options: webOptions)
-        }
         .sheet(item: $webShareQR) { source in
             let link = source == .local ? qrURLString : webServer.publicLink.url?.absoluteString
             if let link {
@@ -196,7 +192,10 @@ struct GalleryView: View {
             }
         }
         .onChange(of: webServer.isRunning) { _, running in
-            if !running { webShareQR = nil }
+            if !running {
+                webShareQR = nil
+                confirmPublicLink = false
+            }
         }
         .onChange(of: webServer.publicLink) { _, state in
             if webShareQR == .publicLink && state.url == nil { webShareQR = nil }
@@ -372,21 +371,32 @@ struct GalleryView: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 Button {
-                    if webServer.isRunning { webServer.stop() } else { choosingWebSource = true }
+                    if webServer.isRunning {
+                        webServer.stop()
+                    } else if subscriptionManager.canUseWebShare == true {
+                        let photos = PhotoWebShare(depthEstimator: depthEstimator, strength: webStrength, options: webOptions)
+                        webServer.startGallery(photos: photos)
+                    } else {
+                        showVideoSubscriptionSheet = true
+                    }
                 } label: {
                     Label(webServer.isRunning ? "Stop Web Share" : "Start Network Share", systemImage: webServer.isRunning ? "wifi.slash" : "wifi")
                         .frame(maxWidth: .infinity, alignment: .center)
                 }
                 .buttonStyle(.bordered)
-                .disabled(isImporting || isSelecting || isDeletingSelection)
+                .disabled(isImporting || isSelecting || isDeletingSelection || (!webServer.isRunning && subscriptionManager.canUseWebShare == nil))
 
+                if subscriptionManager.canUseWebShare == true && (!webServer.isRunning || webServer.offersPhotoLibrary) {
+                    WebSharePhotoAccessView(webServer: webServer)
+                } else if subscriptionManager.canUseWebShare == false {
+                    Text("Web Share requires an active subscription or a lifetime purchase.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 if webServer.isRunning {
                     VStack(alignment: .leading, spacing: 8) {
-                        if let source = webServer.photosSource {
-                            Text(source.title).font(.subheadline.bold())
-                        }
                         if webServer.isSharingLiveVideo {
-                            Text("Open the link on your headset, choose Watch Live 3D, then Enter VR. Keep StereoShift open while watching.")
+                            Text("Open the link on your headset, choose Watch Live 3D, then Headset 3D. Keep StereoShift open while watching.")
                                 .font(.subheadline)
                             Button("Stop Live Video") { webServer.removeLiveVideo() }
                                 .buttonStyle(.bordered)
@@ -397,6 +407,16 @@ struct GalleryView: View {
                         }
 
                         switch webServer.publicLink {
+                        case .off, .unavailable:
+                            if webServer.publicLink == .unavailable {
+                                Text("The public link is unavailable.")
+                                    .font(.caption)
+                            }
+                            Button(webServer.publicLink == .off ? "Enable Public Link" : "Retry public link") {
+                                confirmPublicLink = true
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         case .connecting:
                             ProgressView("Starting public link…")
                         case .ready(let url):
@@ -404,10 +424,9 @@ struct GalleryView: View {
                             ShareLink(item: url) { Label("Share link", systemImage: "square.and.arrow.up") }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
-                        case .unavailable:
-                            Text("The public link is unavailable.")
-                                .font(.caption)
-                            Button("Retry public link") { webServer.retryPublicLink() }
+                        }
+                        if webServer.publicLink == .connecting || webServer.publicLink.url != nil {
+                            Button("Turn Off Public Link") { webServer.disablePublicLink() }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                         }
@@ -441,6 +460,12 @@ struct GalleryView: View {
         }
         .padding(16)
         .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .alert("Enable public link?", isPresented: $confirmPublicLink) {
+            Button("Cancel", role: .cancel) {}
+            Button("Enable Public Link") { webServer.enablePublicLink() }
+        } message: {
+            Text("People outside your local network can open this link. Anyone who opens it must enter the 4-digit PIN to view your shared photos and videos.")
+        }
     }
 
     private func webShareAddress(_ title: LocalizedStringKey, address: String, qr: WebShareQR) -> some View {

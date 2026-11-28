@@ -38,6 +38,14 @@ func TestGalleryProxy(t *testing.T) {
 		{"head", "HEAD", "/media/test.mp4", "", "", "/media/test.mp4", 206},
 		{"page", "GET", "/?code=1234", "", "", "/", 206},
 		{"pagination", "GET", "/api/items?limit=4&code=0000", "", "", "/api/items?limit=4", 206},
+		{"photos page", "GET", "/?source=photos&code=1234", "", "", "/?source=photos", 206},
+		{"photos list", "GET", "/api/items?source=photos&kind=image&limit=2", "", "", "/api/items?kind=image&limit=2&source=photos", 206},
+		{"photo access", "GET", "/api/photos-access?pin=1234", "", "", "/api/photos-access", 206},
+		{"photo cover", "GET", "/photos/thumb/abc?code=1234", "", "", "/photos/thumb/abc", 206},
+		{"compact photo", "GET", "/photos/media/abc?preview=compact&code=1234", "", "", "/photos/media/abc?preview=compact", 206},
+		{"compact gallery preview", "GET", "/media/photo.heic?preview=compact&code=1234", "", "", "/media/photo.heic?preview=compact", 206},
+		{"photos seek", "GET", "/photos/media/abc?start=42.5&layout=sideBySide&code=1234", "", "", "/photos/media/abc?layout=sideBySide&start=42.5", 206},
+		{"live seek", "GET", "/live/abc.mp4?start=42", "", "", "/live/abc.mp4?start=42", 206},
 		{"rebuild thumbnail", "GET", "/thumb/photo.jpg?rebuild=1&code=0000", "", "", "/thumb/photo.jpg?rebuild=1", 206},
 		{"form", "POST", "/session-auth?pin=2468", "https://four-test-words-here.trycloudflare.com", "pin=1234", "/session-auth?pin=1234", 206},
 		{"foreign origin", "POST", "/session-auth", "https://example.org", "pin=1234", "", 403},
@@ -54,6 +62,7 @@ func TestGalleryProxy(t *testing.T) {
 					t.Error("incorrect origin headers")
 				}
 				w.Header().Set("Content-Range", "bytes 8-9/10")
+				w.Header().Set("X-Video-Duration", "45.0")
 				w.WriteHeader(206)
 				io.WriteString(w, "89")
 			}))
@@ -75,6 +84,9 @@ func TestGalleryProxy(t *testing.T) {
 			}
 			if tc.method == "HEAD" && w.Body.Len() != 0 {
 				t.Error("unexpected body")
+			}
+			if tc.wantPath != "" && w.Header().Get("X-Video-Duration") != "45.0" {
+				t.Error("missing playback duration")
 			}
 			if w.Header().Get("Cloudflare-CDN-Cache-Control") != "no-store" {
 				t.Error("missing CDN cache policy")
@@ -145,5 +157,22 @@ func TestLiveRegistration(t *testing.T) {
 	case <-ended:
 	case <-time.After(5 * time.Second):
 		t.Fatal("connector did not stop")
+	}
+}
+
+func TestEstablishedLinkReconnectsWithoutRepublishing(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	attempts, announcements := 0, 0
+	err := maintainPublicLink(ctx, func(string) { announcements++ }, func(ready func(string)) error {
+		attempts++
+		ready("https://same-ticket.example")
+		if attempts == 2 {
+			cancel()
+		}
+		return io.EOF
+	})
+	if err != io.EOF || attempts != 2 || announcements != 1 {
+		t.Fatalf("got %d attempts, %d announcements, %v", attempts, announcements, err)
 	}
 }

@@ -144,21 +144,35 @@ func (g *gallery) ProxyHTTP(w connection.ResponseWriter, tr *tracing.TracedHTTPR
 			return nil
 		}
 		p := r.URL.Path
-		if p != "/" && p != "/api/items" && !strings.HasPrefix(p, "/media/") && !strings.HasPrefix(p, "/thumb/") && !strings.HasPrefix(p, "/live/") {
+		var allowed []string
+		switch {
+		case p == "/":
+			allowed = []string{"source"}
+		case p == "/api/items":
+			allowed = []string{"offset", "limit", "source", "kind"}
+		case p == "/api/photos-access", strings.HasPrefix(p, "/photos/thumb/"):
+		case strings.HasPrefix(p, "/media/"):
+			allowed = []string{"preview"}
+		case strings.HasPrefix(p, "/photos/media/"):
+			allowed = []string{"layout", "start", "preview"}
+		case strings.HasPrefix(p, "/live/"):
+			allowed = []string{"start"}
+		case strings.HasPrefix(p, "/thumb/"):
+			if r.URL.Query().Get("rebuild") == "1" {
+				allowed = []string{"rebuild"}
+			}
+		default:
 			w.WriteHeader(404)
 			return nil
 		}
-		if p == "/api/items" {
-			params := url.Values{}
-			for _, name := range []string{"offset", "limit"} {
-				if v := r.URL.Query().Get(name); v != "" {
-					params.Set(name, v)
-				}
+		params := url.Values{}
+		query := r.URL.Query()
+		for _, name := range allowed {
+			if value := query.Get(name); value != "" {
+				params.Set(name, value)
 			}
-			target.RawQuery = params.Encode()
-		} else if strings.HasPrefix(p, "/thumb/") && r.URL.Query().Get("rebuild") == "1" {
-			target.RawQuery = "rebuild=1"
 		}
+		target.RawQuery = params.Encode()
 	}
 	req, err := http.NewRequestWithContext(r.Context(), method, target.String(), nil)
 	if err != nil {
@@ -175,7 +189,7 @@ func (g *gallery) ProxyHTTP(w connection.ResponseWriter, tr *tracing.TracedHTTPR
 		return err
 	}
 	defer resp.Body.Close()
-	for _, name := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "Set-Cookie", "Location"} {
+	for _, name := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "Retry-After", "Set-Cookie", "Location", "X-Video-Duration", "X-Photo-Access-Version"} {
 		for _, value := range resp.Header.Values(name) {
 			h.Add(name, value)
 		}
@@ -270,6 +284,35 @@ func serve(ctx context.Context, port int, key string, ready func(string)) error 
 	if err != nil {
 		return errors.Join(errProvision, err)
 	}
+	return maintainPublicLink(ctx, ready, func(registered func(string)) error {
+		return serveEdge(ctx, port, key, t, registered)
+	})
+}
+
+// Re-register the same ticket after an established edge drops, retaining the
+// URL and the existing PIN session. Initial failures still go to the phone UI.
+func maintainPublicLink(ctx context.Context, ready func(string), connect func(func(string)) error) error {
+	published := false
+	for attempt := 0; ; attempt++ {
+		err := connect(func(url string) {
+			if !published {
+				published = true
+				ready(url)
+			}
+			attempt = 0
+		})
+		if ctx.Err() != nil || !published || attempt >= 6 {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second << min(attempt, 4)):
+		}
+	}
+}
+
+func serveEdge(ctx context.Context, port int, key string, t ticket, ready func(string)) error {
 	tlsConf, err := edgeTLS()
 	if err != nil {
 		return err
@@ -302,7 +345,9 @@ func serve(ctx context.Context, port int, key string, ready func(string)) error 
 	signal := &connectedSignal{ch: make(chan struct{})}
 	control := connection.NewControlStream(observer(), signal, props, 0, edge.RemoteAddr().(*net.TCPAddr).IP, nil, 15*time.Second, ctx.Done(), time.Second, connection.HTTP2)
 	conn := connection.NewHTTP2Connection(edge, g, clientConfig.ConnectionOptionsSnapshot(edge.LocalAddr().(*net.TCPAddr).IP, 0), observer(), 0, control, &log)
+	announced := make(chan struct{})
 	go func() {
+		defer close(announced)
 		timer := time.NewTimer(25 * time.Second)
 		defer timer.Stop()
 		select {
@@ -318,7 +363,11 @@ func serve(ctx context.Context, port int, key string, ready func(string)) error 
 		}
 	}()
 	err = conn.Serve(ctx)
-	if cause := context.Cause(ctx); cause != nil {
+	cause := context.Cause(ctx)
+	cancel(nil)
+	// Join the registration callback before returning to the reconnect loop.
+	<-announced
+	if cause != nil {
 		return cause
 	}
 	return err

@@ -309,7 +309,7 @@
 
 "Share Live 3D Video" = "リアルタイム3D動画を共有";
 "Stop Live Video" = "リアルタイム動画の共有を停止";
-"Open the link on your headset, choose Watch Live 3D, then Enter VR. Keep StereoShift open while watching." = "ヘッドセットでリンクを開き、「Watch Live 3D」、「Enter VR」の順に選択してください。視聴中は StereoShift を開いたままにしてください。";
+"Open the link on your headset, choose Watch Live 3D, then Headset 3D. Keep StereoShift open while watching." = "ヘッドセットでリンクを開き、「Watch Live 3D」、「Headset 3D」の順に選択してください。視聴中は StereoShift を開いたままにしてください。";
 
 "Sharing selected iPhone photos and videos" = "選択したiPhoneの写真とビデオを共有中";
 "Sharing your limited Photos library" = "アクセスを許可した写真とビデオを共有中";
@@ -332,3 +332,16 @@
 "Limited access" = "制限付きアクセス";
 "Full library access" = "ライブラリへのフルアクセス";
 "Library access is unavailable. You can still choose individual items." = "ライブラリにアクセスできません。項目を個別に選択できます。";
+"Add to Web Share" = "Web共有に追加";
+"Allow Photos access to browse iPhone Photos on the shared webpage." = "共有ウェブページで iPhone の写真を閲覧するには、写真へのアクセスを許可してください。";
+"Manage Shared Photos" = "共有する写真を管理";
+"All allowed photos and videos" = "アクセスが許可されたすべての写真とビデオ";
+"Selected photos and videos" = "選択した写真とビデオ";
+"iOS Photos permission" = "iOSの写真へのアクセス権";
+"Photos access is off" = "写真へのアクセスはオフです";
+"Only items allowed in iOS can appear on the webpage." = "ウェブページには、iOSでアクセスが許可された項目のみが表示されます。";
+"Enable Public Link" = "公開リンクを有効にする";
+"Enable public link?" = "公開リンクを有効にしますか？";
+"Turn Off Public Link" = "公開リンクを無効にする";
+"People outside your local network can open this link. Anyone who opens it must enter the 4-digit PIN to view your shared photos and videos." = "ローカルネットワークの外からもこのリンクを開けるようになります。共有した写真やビデオを見るには、リンクを開いた人が4桁のPINを入力する必要があります。";
+"Web Share requires an active subscription or a lifetime purchase." = "Web共有を利用するには、有効なサブスクリプションまたは買い切りの購入が必要です。";

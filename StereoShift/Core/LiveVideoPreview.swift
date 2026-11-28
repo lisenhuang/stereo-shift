@@ -39,6 +39,8 @@ final class LiveVideoPreview: ObservableObject {
     private let renderer = PreviewFrameRenderer()
     private var revision = 0
     private var seeking = false
+    private var pausedSeekTarget: CMTime?
+    private var stillGenerator: AVAssetImageGenerator?
     private var wantsPlayback = true
 
     func run(url: URL, spatial: Bool, processor: VideoProcessor, strength: Float, options: Stereo3DOptions) async {
@@ -48,6 +50,8 @@ final class LiveVideoPreview: ObservableObject {
         duration = 0
         wantsPlayback = true
         seeking = false
+        pausedSeekTarget = nil
+        stillGenerator = nil
         player.isMuted = isMuted
         player.allowsExternalPlayback = false
         defer { stop() }
@@ -63,6 +67,13 @@ final class LiveVideoPreview: ObservableObject {
             let item = AVPlayerItem(asset: asset)
             let nextFrame = try configureOutput(for: item, track: track, spatial: spatial, duration: length,
                                                 size: size, transform: transform, fps: fps)
+            if !spatial {
+                let generator = AVAssetImageGenerator(asset: asset)
+                generator.videoComposition = item.videoComposition
+                generator.requestedTimeToleranceBefore = CMTime(seconds: 1 / max(1, Double(fps)), preferredTimescale: 600)
+                generator.requestedTimeToleranceAfter = .zero
+                stillGenerator = generator
+            }
             let ended = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification,
                                                                object: item, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
@@ -98,7 +109,17 @@ final class LiveVideoPreview: ObservableObject {
                     position = min(duration, max(0, time))
                 }
                 if needsFrame || isPlaying {
-                    if let (input, timestamp) = nextFrame(), !lastTimestamp.isValid || timestamp != lastTimestamp {
+                    let sample: (PreviewInput, CMTime)?
+                    if needsFrame, let target = pausedSeekTarget, let generator = stillGenerator {
+                        // A paused AVPlayer may never deliver seek completion or a new output frame.
+                        // Decode the requested still with the same oriented, scaled composition.
+                        let still = try await generator.image(at: target)
+                        guard seenRevision == revision else { continue }
+                        sample = (.video(try PixelBufferUtilities.makePixelBuffer(from: still.image)), still.actualTime)
+                    } else {
+                        sample = nextFrame(needsFrame)
+                    }
+                    if let (input, timestamp) = sample, !lastTimestamp.isValid || timestamp != lastTimestamp {
                         let frame = try await renderer.image(for: input, processor: processor, strength: strength,
                                                              options: options, state: state)
                         try Task.checkCancellation()
@@ -122,7 +143,7 @@ final class LiveVideoPreview: ObservableObject {
     }
 
     private func configureOutput(for item: AVPlayerItem, track: AVAssetTrack, spatial: Bool, duration length: CMTime,
-                                 size: CGSize, transform: CGAffineTransform, fps: Float) throws -> () -> (PreviewInput, CMTime)? {
+                                 size: CGSize, transform: CGAffineTransform, fps: Float) throws -> (Bool) -> (PreviewInput, CMTime)? {
         let attributes = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
         if spatial {
             guard #available(iOS 17.2, *), VTIsStereoMVHEVCDecodeSupported() else {
@@ -131,7 +152,7 @@ final class LiveVideoPreview: ObservableObject {
             let spec = AVVideoOutputSpecification(tagCollections: [.stereoscopicForVideoOutput()])
             let output = AVPlayerVideoOutput(specification: spec)
             player.videoOutput = output
-            return {
+            return { _ in
                 guard let sample = output.taggedBuffers(forHostTime: CMClockGetTime(CMClockGetHostTimeClock())) else { return nil }
                 return (.spatial(sample.taggedBufferGroup, transform), sample.presentationTime)
             }
@@ -148,10 +169,12 @@ final class LiveVideoPreview: ObservableObject {
                                                                     renderSize: target, transform: scaled)
             let output = AVPlayerItemVideoOutput(pixelBufferAttributes: attributes)
             item.add(output)
-            return {
-                let time = output.itemTime(forHostTime: CACurrentMediaTime())
+            return { needsFrame in
+                // A paused player has no advancing host clock. Ask for the actual seek
+                // position even when the output has already marked that frame as seen.
+                let time = needsFrame ? item.currentTime() : output.itemTime(forHostTime: CACurrentMediaTime())
                 var presentation = CMTime.invalid
-                guard output.hasNewPixelBuffer(forItemTime: time),
+                guard needsFrame || output.hasNewPixelBuffer(forItemTime: time),
                       let frame = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: &presentation) else { return nil }
                 return (.video(frame), presentation)
             }
@@ -163,6 +186,8 @@ final class LiveVideoPreview: ObservableObject {
             pause()
         } else if position >= duration - 0.01 {
             seek(to: 0, resume: true)
+        } else if let target = pausedSeekTarget {
+            seek(to: target.seconds, resume: true)
         } else {
             play()
         }
@@ -186,16 +211,25 @@ final class LiveVideoPreview: ObservableObject {
         pause()
         revision += 1
         let requestedRevision = revision
-        seeking = true
         wantsPlayback = resume
         position = min(duration, max(0, seconds))
         // Seeking exactly to EOF can produce no image. Display the final video frame.
         let target = CMTime(seconds: min(position, max(0, duration - 1.0 / 600)), preferredTimescale: 600)
-        Task {
-            guard requestedRevision == revision else { return }
-            await player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
-            if requestedRevision == revision { seeking = false }
+        if !resume, stillGenerator != nil {
+            pausedSeekTarget = target
+            seeking = false
+            return
         }
+        pausedSeekTarget = nil
+        seeking = true
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            guard let self else { return }
+            Task { @MainActor in
+                guard self.revision == requestedRevision else { return }
+                self.seeking = false
+            }
+        }
+        if resume { play() }
     }
 
     func toggleSound() {
@@ -206,6 +240,9 @@ final class LiveVideoPreview: ObservableObject {
     func stop() {
         pause()
         revision += 1
+        stillGenerator?.cancelAllCGImageGeneration()
+        stillGenerator = nil
+        pausedSeekTarget = nil
         player.replaceCurrentItem(with: nil)
         if #available(iOS 17.2, *) { player.videoOutput = nil }
     }

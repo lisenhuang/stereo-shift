@@ -309,7 +309,7 @@
 
 "Share Live 3D Video" = "分享实时 3D 视频";
 "Stop Live Video" = "停止分享实时视频";
-"Open the link on your headset, choose Watch Live 3D, then Enter VR. Keep StereoShift open while watching." = "在头显中打开链接，选择“Watch Live 3D”，然后选择“Enter VR”。观看时请保持 StereoShift 在前台运行。";
+"Open the link on your headset, choose Watch Live 3D, then Headset 3D. Keep StereoShift open while watching." = "在头显中打开链接，选择“Watch Live 3D”，然后选择“Headset 3D”。观看时请保持 StereoShift 在前台运行。";
 
 "Sharing selected iPhone photos and videos" = "正在分享所选的 iPhone 照片和视频";
 "Sharing your limited Photos library" = "正在分享有限访问的照片图库";
@@ -332,3 +332,16 @@
 "Limited access" = "有限访问";
 "Full library access" = "完全访问图库";
 "Library access is unavailable. You can still choose individual items." = "无法访问图库。你仍可单独选择要分享的项目。";
+"Add to Web Share" = "添加到网页共享";
+"Allow Photos access to browse iPhone Photos on the shared webpage." = "允许访问照片后，即可在共享网页上浏览 iPhone 照片。";
+"Manage Shared Photos" = "管理共享照片";
+"All allowed photos and videos" = "所有允许访问的照片和视频";
+"Selected photos and videos" = "选定的照片和视频";
+"iOS Photos permission" = "iOS 照片权限";
+"Photos access is off" = "照片访问权限已关闭";
+"Only items allowed in iOS can appear on the webpage." = "网页上只能显示 iOS 允许访问的项目。";
+"Enable Public Link" = "启用公开链接";
+"Enable public link?" = "启用公开链接？";
+"Turn Off Public Link" = "关闭公开链接";
+"People outside your local network can open this link. Anyone who opens it must enter the 4-digit PIN to view your shared photos and videos." = "局域网以外的人也可以打开此链接。任何人都必须输入 4 位 PIN 码，才能查看你共享的照片和视频。";
+"Web Share requires an active subscription or a lifetime purchase." = "使用网页共享需要有效订阅或终身购买。";

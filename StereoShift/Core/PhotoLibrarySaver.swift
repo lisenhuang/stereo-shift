@@ -6,7 +6,7 @@ enum PhotoLibrarySaver {
         try await requestAddOnlyAuthorizationIfNeeded()
         try await performChanges {
             let request = PHAssetCreationRequest.forAsset()
-            request.addResource(with: .photo, fileURL: url, options: nil)
+            request.addResource(with: .photo, fileURL: url, options: sbsResourceOptions(for: url))
         }
     }
 
@@ -14,8 +14,14 @@ enum PhotoLibrarySaver {
         try await requestAddOnlyAuthorizationIfNeeded()
         try await performChanges {
             let request = PHAssetCreationRequest.forAsset()
-            request.addResource(with: .video, fileURL: url, options: nil)
+            request.addResource(with: .video, fileURL: url, options: sbsResourceOptions(for: url))
         }
+    }
+
+    private static func sbsResourceOptions(for url: URL) -> PHAssetResourceCreationOptions {
+        let options = PHAssetResourceCreationOptions()
+        options.originalFilename = "StereoShift-SBS-" + url.lastPathComponent
+        return options
     }
 
     private static func requestAddOnlyAuthorizationIfNeeded() async throws {

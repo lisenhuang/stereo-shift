@@ -13,6 +13,8 @@ final class SubscriptionManager: ObservableObject {
     @Published private(set) var products: [Product] = []
     @Published private(set) var isSubscribed = false
     @Published private(set) var canAccessVideo = false
+    // Nil until StoreKit has checked the host's current purchases on this launch.
+    @Published private(set) var canUseWebShare: Bool?
     @Published private(set) var hasResolvedEntitlements = false
     @Published private(set) var isLoadingProducts = false
     @Published private(set) var isPurchasing = false
@@ -30,6 +32,12 @@ final class SubscriptionManager: ObservableObject {
     private let orderedProductIDs: [String]
     private let productIDSet: Set<String>
     private var updatesTask: Task<Void, Never>?
+    private var subscriptionStatusTask: Task<Void, Never>?
+    private var webShareExpiryTask: Task<Void, Never>?
+    private var expectedWebShareRenewal: Date?
+    private var renewalCheckDeadline: Date?
+    private let renewalCheckWindow: TimeInterval = 120
+    private var entitlementRefreshID = UUID()
     private var pathMonitor: NWPathMonitor?
     private let pathMonitorQueue = DispatchQueue(label: "com.huanglisen.stereoshift.subscription.pathmonitor")
     private let userDefaults: UserDefaults
@@ -58,9 +66,18 @@ final class SubscriptionManager: ObservableObject {
             await self?.observeTransactionUpdates()
         }
 
+        subscriptionStatusTask = Task { [weak self] in
+            for await status in Product.SubscriptionInfo.Status.updates {
+                guard let self else { return }
+                if case let .verified(transaction) = status.transaction, self.productIDSet.contains(transaction.productID) {
+                    await self.refreshEntitlements()
+                }
+            }
+        }
+
         Task {
-            await refreshProducts()
             await refreshEntitlements()
+            await refreshProducts()
         }
     }
 
@@ -70,6 +87,8 @@ final class SubscriptionManager: ObservableObject {
 
     deinit {
         updatesTask?.cancel()
+        subscriptionStatusTask?.cancel()
+        webShareExpiryTask?.cancel()
         pathMonitor?.cancel()
     }
 
@@ -96,21 +115,82 @@ final class SubscriptionManager: ObservableObject {
     }
 
     func refreshEntitlements() async {
+        let refreshID = UUID()
+        entitlementRefreshID = refreshID
         var hasActiveEntitlement = false
+        var shareUntil = Date.distantPast
+        var expectsRenewal = false
+        var confirmedLoss = false
 
         for await result in Transaction.currentEntitlements {
             guard case let .verified(transaction) = result else { continue }
             guard productIDSet.contains(transaction.productID) else { continue }
-            guard transaction.revocationDate == nil else { continue }
-            guard !transaction.isUpgraded else { continue }
-            if let expirationDate = transaction.expirationDate, expirationDate <= Date() {
+            guard transaction.revocationDate == nil else {
+                confirmedLoss = true
                 continue
             }
-
-            hasActiveEntitlement = true
-            break
+            guard !transaction.isUpgraded else { continue }
+            if transaction.expirationDate.map({ $0 > Date() }) ?? true {
+                hasActiveEntitlement = true
+            }
+            if transaction.productID == Self.lifetimeVideoProductID {
+                shareUntil = .distantFuture
+                break
+            }
+            if transaction.productID == Self.weeklyVideoProductID, let expiry = transaction.expirationDate {
+                let status = await transaction.subscriptionStatus
+                // The status update and currentEntitlements can straddle a renewal.
+                // Use the expiry belonging to the newest verified transaction in this chain.
+                if let status, case let .verified(latest) = status.transaction,
+                   latest.originalID == transaction.originalID {
+                    if latest.revocationDate != nil || status.state == .revoked {
+                        confirmedLoss = true
+                    } else if status.state == .subscribed || status.state == .inGracePeriod {
+                        shareUntil = max(shareUntil, expiry, latest.expirationDate ?? .distantPast)
+                        expectsRenewal = true
+                        if case let .verified(renewal) = status.renewalInfo {
+                            expectsRenewal = renewal.willAutoRenew
+                            if status.state == .inGracePeriod, let end = renewal.gracePeriodExpirationDate {
+                                shareUntil = max(shareUntil, end)
+                            }
+                        }
+                    }
+                } else {
+                    // The current-entitlements transaction itself is verified.
+                    shareUntil = max(shareUntil, expiry)
+                    expectsRenewal = true
+                }
+            }
         }
 
+        // A purchase, refund or foreground refresh may have started a newer lookup.
+        guard entitlementRefreshID == refreshID else { return }
+        webShareExpiryTask?.cancel()
+        let remaining = shareUntil.timeIntervalSinceNow
+        if remaining > 0 {
+            expectedWebShareRenewal = expectsRenewal ? shareUntil : nil
+            renewalCheckDeadline = nil
+        } else if confirmedLoss {
+            expectedWebShareRenewal = nil
+            renewalCheckDeadline = nil
+        } else if let expiry = expectedWebShareRenewal, renewalCheckDeadline == nil {
+            // Hold the session while StoreKit reconciles its snapshots. Withhold all
+            // media until the renewed transaction is verified.
+            renewalCheckDeadline = min(expiry, Date()).addingTimeInterval(renewalCheckWindow)
+        }
+        let recheckRemaining = renewalCheckDeadline?.timeIntervalSinceNow ?? 0
+        if remaining > 0 {
+            canUseWebShare = true
+        } else {
+            canUseWebShare = recheckRemaining > 0 ? nil : false
+        }
+        let nextCheck = recheckRemaining > 0 ? min(2, recheckRemaining) : remaining
+        if nextCheck > 0 && shareUntil != .distantFuture {
+            webShareExpiryTask = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(nextCheck)) } catch { return }
+                await self?.refreshEntitlements()
+            }
+        }
         isSubscribed = hasActiveEntitlement
         hasResolvedEntitlements = true
         if hasActiveEntitlement {

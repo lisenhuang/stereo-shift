@@ -1,0 +1,60 @@
+{
+  "identifier": "29856C11-2DDC-45ED-B45D-2961947CAA66",
+  "nonRenewingSubscriptions": [],
+  "products": [
+    {
+      "displayPrice": "9.99",
+      "familyShareable": false,
+      "internalID": "10002",
+      "localizations": [
+        {
+          "description": "StereoShift test purchase",
+          "displayName": "Lifetime",
+          "locale": "en_US"
+        }
+      ],
+      "productID": "com.huanglisen.stereoshift.video.lifetime",
+      "referenceName": "Lifetime",
+      "type": "NonConsumable"
+    }
+  ],
+  "settings": {
+    "_locale": "en_US",
+    "_storefront": "USA",
+    "_storeKitErrors": []
+  },
+  "subscriptionGroups": [
+    {
+      "id": "10001",
+      "localizations": [],
+      "name": "StereoShift Test",
+      "subscriptions": [
+        {
+          "displayPrice": "1.99",
+          "familyShareable": false,
+          "internalID": "10003",
+          "localizations": [
+            {
+              "description": "StereoShift test purchase",
+              "displayName": "Weekly",
+              "locale": "en_US"
+            }
+          ],
+          "productID": "com.huanglisen.stereoshift.video.weekly",
+          "referenceName": "Weekly",
+          "type": "RecurringSubscription",
+          "adHocOffers": [],
+          "codeOffers": [],
+          "groupNumber": 1,
+          "introductoryOffer": null,
+          "recurringSubscriptionPeriod": "P1W",
+          "subscriptionGroupID": "10001"
+        }
+      ]
+    }
+  ],
+  "version": {
+    "major": 3,
+    "minor": 0
+  }
+}

@@ -309,7 +309,7 @@
 
 "Share Live 3D Video" = "Compartilhar vídeo 3D ao vivo";
 "Stop Live Video" = "Parar de compartilhar o vídeo ao vivo";
-"Open the link on your headset, choose Watch Live 3D, then Enter VR. Keep StereoShift open while watching." = "Abra o link no headset, selecione Watch Live 3D e depois Enter VR. Mantenha o StereoShift aberto enquanto assiste.";
+"Open the link on your headset, choose Watch Live 3D, then Headset 3D. Keep StereoShift open while watching." = "Abra o link no headset, selecione Watch Live 3D e depois Headset 3D. Mantenha o StereoShift aberto enquanto assiste.";
 
 "Sharing selected iPhone photos and videos" = "Compartilhando fotos e vídeos selecionados do iPhone";
 "Sharing your limited Photos library" = "Compartilhando a fototeca com acesso limitado";
@@ -332,3 +332,16 @@
 "Limited access" = "Acesso limitado";
 "Full library access" = "Acesso total à fototeca";
 "Library access is unavailable. You can still choose individual items." = "A fototeca está indisponível. Você ainda pode escolher itens individuais.";
+"Add to Web Share" = "Adicionar ao compartilhamento web";
+"Allow Photos access to browse iPhone Photos on the shared webpage." = "Permita o acesso às Fotos para navegar pelas fotos do iPhone na página compartilhada.";
+"Manage Shared Photos" = "Gerenciar fotos compartilhadas";
+"All allowed photos and videos" = "Todas as fotos e vídeos permitidos";
+"Selected photos and videos" = "Fotos e vídeos selecionados";
+"iOS Photos permission" = "Permissão de acesso às Fotos no iOS";
+"Photos access is off" = "O acesso às Fotos está desativado";
+"Only items allowed in iOS can appear on the webpage." = "Somente os itens permitidos no iOS podem aparecer na página compartilhada.";
+"Enable Public Link" = "Ativar link público";
+"Enable public link?" = "Ativar o link público?";
+"Turn Off Public Link" = "Desativar link público";
+"People outside your local network can open this link. Anyone who opens it must enter the 4-digit PIN to view your shared photos and videos." = "Pessoas fora da sua rede local poderão abrir este link. Quem abrir o link precisará digitar o PIN de 4 dígitos para ver as fotos e os vídeos que você compartilhar.";
+"Web Share requires an active subscription or a lifetime purchase." = "O compartilhamento pela web requer uma assinatura ativa ou uma compra vitalícia.";

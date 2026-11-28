@@ -5,6 +5,20 @@ import Testing
 
 @MainActor
 struct DebugPaidAccessTests {
+    @Test func previousPurchaseCacheCannotOpenWebShare() async throws {
+        let suite = "WebSharePurchaseCache.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "has_cached_video_subscription_state")
+        defaults.set(true, forKey: "cached_video_subscription_state")
+        defaults.set(true, forKey: "has_ever_subscribed_to_video")
+        let manager = SubscriptionManager(productIDs: [], userDefaults: defaults)
+        #expect(manager.canAccessVideo)
+        #expect(manager.canUseWebShare == nil)
+        await manager.refreshEntitlements()
+        #expect(manager.canUseWebShare != true)
+    }
+
     @Test func overrideSurvivesRefreshWithoutPersistingPaidState() async throws {
         let suite = "DebugPaidAccessTests.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
@@ -16,6 +30,7 @@ struct DebugPaidAccessTests {
         manager.enableDebugPaidAccessForSession()
         #expect(manager.canAccessVideo)
         #expect(manager.isDebugPaidAccessEnabled)
+        #expect(manager.canUseWebShare != true)
         await manager.refreshEntitlements()
         #expect(manager.canAccessVideo)
         #expect(!manager.isSubscribed)

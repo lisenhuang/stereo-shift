@@ -309,7 +309,7 @@
 
 "Share Live 3D Video" = "مشاركة فيديو ثلاثي الأبعاد مباشرةً";
 "Stop Live Video" = "إيقاف مشاركة الفيديو المباشر";
-"Open the link on your headset, choose Watch Live 3D, then Enter VR. Keep StereoShift open while watching." = "افتح الرابط في نظارة الواقع الافتراضي واختر Watch Live 3D ثم Enter VR. أبقِ StereoShift مفتوحًا أثناء المشاهدة.";
+"Open the link on your headset, choose Watch Live 3D, then Headset 3D. Keep StereoShift open while watching." = "افتح الرابط في نظارة الواقع الافتراضي واختر Watch Live 3D ثم Headset 3D. أبقِ StereoShift مفتوحًا أثناء المشاهدة.";
 
 "Sharing selected iPhone photos and videos" = "تتم مشاركة الصور والفيديوهات المحددة من iPhone";
 "Sharing your limited Photos library" = "تتم مشاركة مكتبة الصور ذات الوصول المحدود";
@@ -332,3 +332,16 @@
 "Limited access" = "وصول محدود";
 "Full library access" = "وصول كامل إلى المكتبة";
 "Library access is unavailable. You can still choose individual items." = "الوصول إلى المكتبة غير متاح. لا يزال بإمكانك اختيار عناصر منفردة.";
+"Add to Web Share" = "إضافة إلى مشاركة الويب";
+"Allow Photos access to browse iPhone Photos on the shared webpage." = "اسمح بالوصول إلى الصور لتصفح صور iPhone على صفحة الويب المشتركة.";
+"Manage Shared Photos" = "إدارة الصور المشتركة";
+"All allowed photos and videos" = "كل الصور ومقاطع الفيديو المسموح بها";
+"Selected photos and videos" = "صور ومقاطع فيديو محددة";
+"iOS Photos permission" = "إذن الوصول إلى الصور في iOS";
+"Photos access is off" = "الوصول إلى الصور متوقف";
+"Only items allowed in iOS can appear on the webpage." = "لا تظهر على صفحة الويب إلا العناصر المسموح بها في iOS.";
+"Enable Public Link" = "تفعيل الرابط العام";
+"Enable public link?" = "هل تريد تفعيل الرابط العام؟";
+"Turn Off Public Link" = "إيقاف الرابط العام";
+"People outside your local network can open this link. Anyone who opens it must enter the 4-digit PIN to view your shared photos and videos." = "يمكن للأشخاص خارج شبكتك المحلية فتح هذا الرابط. يجب على كل من يفتحه إدخال رمز PIN المكوّن من 4 أرقام لعرض الصور ومقاطع الفيديو التي تشاركها.";
+"Web Share requires an active subscription or a lifetime purchase." = "تتطلب المشاركة عبر الويب اشتراكًا نشطًا أو شراءً مدى الحياة.";

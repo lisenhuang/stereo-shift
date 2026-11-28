@@ -2,6 +2,7 @@ import Foundation
 import os
 
 enum WebShareLinkState: Equatable {
+    case off
     case connecting
     case ready(URL)
     case unavailable

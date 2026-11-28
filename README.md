@@ -48,15 +48,22 @@ Conversion works offline and requires no account.
 
 ## Web Share
 
+Web Share is available with an active weekly subscription or a lifetime purchase.
 Tap **Start Network Share** in the gallery. Use the local address or its QR code
-on the same Wi-Fi. Send the public HTTPS link or its QR code to viewers on other
-networks and give them the gallery PIN separately. The phone serves photos and
+on the same Wi-Fi. To share outside this network, tap **Enable Public Link**
+and confirm. Send the public link or its QR code and give viewers the PIN separately. The phone serves photos and
 video as viewers request them. The public route streams through Cloudflare.
+
+Viewers can choose the app gallery or the photos shared from the iPhone, then filter
+by **Photos** or **Videos**. Open an item and use the arrows to browse. On Quest 3,
+open the HTTPS link in Meta Quest Browser and choose **Headset 3D** to see the
+stereo image in your room. Use the left thumbstick or point and click the arrows
+below the image. Choose **Side by side** to return to the browser.
 
 Switching apps leaves the share open. iOS may suspend StereoShift in the background
 or while the phone is locked. Reopen the app if viewers lose access. **Stop Web Share** closes
-both routes. If the public connection drops, choose **Retry public link** for
-a fresh Cloudflare-provided address. The Quick Tunnel connector runs inside StereoShift.
+both routes. The public link reconnects after brief network interruptions. If it stays
+unavailable, choose **Retry public link** for a fresh address. The Quick Tunnel connector runs inside StereoShift.
 Cloudflare designates Quick Tunnels for development and testing. See the
 [connector build and testing instructions](QuickTunnel/README.md).
 

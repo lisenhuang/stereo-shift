@@ -1,4 +1,5 @@
 import Foundation
+import Photos
 
 /// Each HTTP consumer owns a cursor. The transport reads again only when the viewer is ready.
 final class GalleryResponseBody {
@@ -44,13 +45,15 @@ final class GalleryResponseBody {
 
 struct PhotoWebRequest {
     let id: UUID
-    let item: PhotoWebShare.Item
+    let item: PHAsset
     let thumbnail: Bool
     let request: GalleryHTTPRequest
 }
 
 struct GalleryHTTPResponse {
+    private(set) var galleryImage: (url: URL, request: GalleryHTTPRequest, packedPreviewLimit: Int?)?
     private(set) var photoRequest: PhotoWebRequest?
+    private(set) var startSeconds: Double = 0
     private(set) var liveVideo: LiveWebVideo?
     private(set) var omitContentLength = false
     let status: Int
@@ -71,13 +74,19 @@ struct GalleryHTTPResponse {
         omitContentLength = true
     }
 
+    init(galleryImage url: URL, request: GalleryHTTPRequest, packedPreviewLimit: Int? = nil) {
+        self.init(200)
+        galleryImage = (url, request, packedPreviewLimit)
+    }
+
     init(photoRequest: PhotoWebRequest) {
         self.init(200)
         self.photoRequest = photoRequest
     }
 
-    init(liveVideo: LiveWebVideo) {
+    init(liveVideo: LiveWebVideo, startSeconds: Double = 0) {
         self.init(200, "", headers: ["Content-Type": "video/mp4", "Accept-Ranges": "none"])
+        self.startSeconds = startSeconds
         self.liveVideo = liveVideo
     }
 

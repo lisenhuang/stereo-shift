@@ -74,7 +74,7 @@ struct VideoFlowView: View {
                 }
                 if inputMode == .regular2D {
                     Button {
-                        guard subscriptionManager.canAccessVideo else { onRequireSubscription(); return }
+                        guard subscriptionManager.canUseWebShare == true else { onRequireSubscription(); return }
                         onShareLiveVideo(LiveWebVideo(sourceURL: sourceVideoURL, strength: strength,
                                                       options: videoOptions, depthEstimator: pipeline.depthEstimator))
                     } label: {
@@ -83,7 +83,7 @@ struct VideoFlowView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.large)
-                    .disabled(!canGenerate)
+                    .disabled(!canGenerate || subscriptionManager.canUseWebShare == nil)
                 }
                 pickerControls
             }

@@ -226,7 +226,7 @@ final class VideoProcessor {
                                                                       quality: options.depthQuality)
             try Task.checkCancellation()
             if options.videoDepthSmoothing > 0, let previous = state.cachedDepth {
-                state.cachedDepth = blendRawDepth(previous: previous, current: prediction, alpha: options.videoDepthSmoothing)
+                state.cachedDepth = Self.blendRawDepth(previous: previous, current: prediction, alpha: options.videoDepthSmoothing)
             } else {
                 state.cachedDepth = prediction
             }
@@ -238,13 +238,15 @@ final class VideoProcessor {
         return try StereoFocusDots.addingIfEnabled(to: stereo, enabled: options.focusDotsEnabled)
     }
 
-    static func processingSize(for sourceSize: CGSize, maxDimension: Int) -> CGSize {
+    static func processingSize(for sourceSize: CGSize, maxDimension: Int, maxShortDimension: Int? = nil) -> CGSize {
+        let shortLimit = min(maxShortDimension ?? maxDimension, maxDimension)
         guard sourceSize.width > 0, sourceSize.height > 0 else {
-            return CGSize(width: maxDimension, height: maxDimension)
+            return CGSize(width: shortLimit, height: shortLimit)
         }
 
-        let maxSide = max(sourceSize.width, sourceSize.height)
-        let scale = min(1, CGFloat(maxDimension) / maxSide)
+        let longSide = max(sourceSize.width, sourceSize.height)
+        let shortSide = min(sourceSize.width, sourceSize.height)
+        let scale = min(1, CGFloat(maxDimension) / longSide, CGFloat(shortLimit) / shortSide)
         let scaledWidth = even(max(2, Int((sourceSize.width * scale).rounded())))
         let scaledHeight = even(max(2, Int((sourceSize.height * scale).rounded())))
 
@@ -314,7 +316,7 @@ final class VideoProcessor {
         }
     }
 
-    private func blendRawDepth(previous: RawDepthMap, current: RawDepthMap, alpha: Float) -> RawDepthMap {
+    static func blendRawDepth(previous: RawDepthMap, current: RawDepthMap, alpha: Float) -> RawDepthMap {
         let prev = previous.depth
         let curr = current.depth
         let width = CVPixelBufferGetWidth(curr)

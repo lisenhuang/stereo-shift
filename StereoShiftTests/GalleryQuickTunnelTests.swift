@@ -27,13 +27,48 @@ final class GalleryQuickTunnelTests: XCTestCase {
     }
 
     @MainActor
+    func testPublicLinkRequiresOptInForEverySession() async throws {
+        var starts = 0
+        let url = try XCTUnwrap(URL(string: "https://example.trycloudflare.com"))
+        let server = GalleryWebServer(runTunnel: { _, _, ready in
+            await MainActor.run { starts += 1; ready(url) }
+            try await Task.sleep(for: .seconds(60))
+        }, localAddress: { "127.0.0.1" })
+        defer { server.stop() }
+        server.updateWebShareAccess(true)
+        server.startGallery()
+        try await waitUntil { server.hostAddress != nil }
+        XCTAssertEqual(starts, 0)
+        XCTAssertEqual(server.publicLink, .off)
+        server.enablePublicLink()
+        server.enablePublicLink()
+        try await waitUntil { server.publicLink == .ready(url) }
+        XCTAssertEqual(starts, 1)
+        server.disablePublicLink()
+        XCTAssertEqual(server.publicLink, .off)
+        XCTAssertNotNil(server.hostAddress)
+        server.enablePublicLink()
+        try await waitUntil { server.publicLink == .ready(url) }
+        server.stop()
+        server.startGallery()
+        server.restoreLocalSharingAfterBackground()
+        try await waitUntil { server.hostAddress != nil }
+        XCTAssertEqual(server.publicLink, .off)
+        XCTAssertEqual(starts, 2)
+    }
+
+    @MainActor
     func testUnavailableTunnelLeavesLocalRouteAvailable() async throws {
         let server = GalleryWebServer(runTunnel: { _, _, _ in throw URLError(.cannotConnectToHost) }, localAddress: { "127.0.0.1" })
-        server.start()
+        server.updateWebShareAccess(true)
+        server.startGallery()
         defer { server.stop() }
-        try await waitUntil { server.publicLink == .unavailable && server.hostAddress != nil }
+        try await waitUntil { server.hostAddress != nil }
+        XCTAssertEqual(server.publicLink, .off)
+        server.enablePublicLink()
+        try await waitUntil { server.publicLink == .unavailable }
         XCTAssertTrue(server.isRunning)
-        server.retryPublicLink()
+        server.enablePublicLink()
         XCTAssertEqual(server.publicLink, .connecting)
         try await waitUntil { server.publicLink == .unavailable }
         XCTAssertEqual(server.hostAddress, "127.0.0.1")
@@ -43,7 +78,8 @@ final class GalleryQuickTunnelTests: XCTestCase {
     func testForegroundRebindsBothListenersAtTheSameIP() async throws {
         let server = GalleryWebServer(runTunnel: { _, _, _ in throw URLError(.cannotConnectToHost) },
                                       localAddress: { "127.0.0.1" })
-        server.start()
+        server.updateWebShareAccess(true)
+        server.startGallery()
         defer { server.stop() }
         try await waitUntil { server.hostAddress == "127.0.0.1" }
         let pin = server.accessPIN
@@ -55,11 +91,57 @@ final class GalleryQuickTunnelTests: XCTestCase {
     }
 
     @MainActor
+    func testForegroundKeepsStreamingToAnAuthenticatedLANViewer() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["STEREOSHIFT_LAN_STREAM_TEST"] == "1",
+                          "Requires the gallery certificate on a disposable simulator")
+        let file = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "live-preview-portrait", withExtension: "mp4"))
+        let source = LiveWebVideo(sourceURL: file, strength: 0.8, options: Stereo3DOptions(), depthEstimator: DepthEstimator())
+        let server = GalleryWebServer(localAddress: { "127.0.0.1" })
+        server.updateWebShareAccess(true)
+        server.shareLiveVideo(source)
+        defer { server.stop() }
+        try await waitUntil { server.hostAddress != nil }
+        let client = URLSession(configuration: .ephemeral)
+        defer { client.invalidateAndCancel() }
+        let base = URL(string: "https://localhost/")!
+        _ = try await client.data(from: XCTUnwrap(URL(string: "/session-auth?pin=" + server.accessPIN, relativeTo: base)))
+        let (stream, response) = try await client.bytes(from: XCTUnwrap(URL(string: source.path + "?start=8", relativeTo: base)))
+        XCTAssertEqual(response.mimeType, "video/mp4")
+        var bytes = Data()
+        for try await byte in stream {
+            bytes.append(byte)
+            if bytes.count == 8 { server.restoreLocalSharingAfterBackground() }
+        }
+        XCTAssertNotNil(bytes.range(of: Data("moof".utf8)))
+        XCTAssertTrue(server.isRunning)
+        let (_, list) = try await client.data(from: XCTUnwrap(URL(string: "/api/items", relativeTo: base)))
+        XCTAssertEqual(list.mimeType, "application/json")
+    }
+
+    @MainActor
+    func testNetworkReturningDuringShareKeepsSessionAndPIN() async throws {
+        var address: String?
+        let server = GalleryWebServer(localAddress: { address })
+        server.updateWebShareAccess(true)
+        server.startGallery()
+        defer { server.stop() }
+        let pin = server.accessPIN
+        XCTAssertNil(server.hostAddress)
+        try await Task.sleep(for: .milliseconds(250))
+        address = "127.0.0.1"
+        try await waitUntil(seconds: 8) { server.hostAddress == address }
+        XCTAssertTrue(server.isRunning)
+        XCTAssertEqual(server.accessPIN, pin)
+        XCTAssertEqual(server.publicLink, .off)
+    }
+
+    @MainActor
     func testDelayedHotspotAddressAfterUnlock() async throws {
         var address: String?
         let server = GalleryWebServer(runTunnel: { _, _, _ in throw URLError(.cannotConnectToHost) },
                                       localAddress: { address })
-        server.start()
+        server.updateWebShareAccess(true)
+        server.startGallery()
         server.restoreLocalSharingAfterBackground()
         XCTAssertNil(server.hostAddress)
         // Simulate a hotspot address becoming available without a default-path change.
@@ -104,7 +186,10 @@ final class GalleryQuickTunnelTests: XCTestCase {
         let thumbnailURL = try AppGalleryLibrary.thumbnailURL(forMediaFilename: photoURL.lastPathComponent)
         try jpeg.prefix(12).write(to: thumbnailURL)
         try FileManager.default.copyItem(at: movie, to: videoURL)
-        server.start()
+        server.updateWebShareAccess(true)
+        server.startGallery()
+        XCTAssertEqual(server.publicLink, .off)
+        server.enablePublicLink()
         try await waitUntil(seconds: 160) { server.publicLink.url != nil && server.hostAddress != nil }
         let viewer = try XCTUnwrap(server.publicLink.url)
         let local = URL(string: "https://localhost/")!
@@ -250,7 +335,10 @@ final class GalleryQuickTunnelTests: XCTestCase {
         XCTAssertEqual(cellularOnly, jpeg)
         server.stop()
         try await waitUntil { try await Self.linkHasEnded(viewer.appendingPathComponent("media/" + videoURL.lastPathComponent), client: client) }
-        server.start()
+        server.updateWebShareAccess(true)
+        server.startGallery()
+        XCTAssertEqual(server.publicLink, .off)
+        server.enablePublicLink()
         try await waitUntil(seconds: 160) { server.publicLink.url != nil }
         XCTAssertNil(server.hostAddress)
         let nextViewer = try XCTUnwrap(server.publicLink.url)

@@ -309,7 +309,7 @@
 
 "Share Live 3D Video" = "लाइव 3D वीडियो शेयर करें";
 "Stop Live Video" = "लाइव वीडियो शेयर करना बंद करें";
-"Open the link on your headset, choose Watch Live 3D, then Enter VR. Keep StereoShift open while watching." = "हेडसेट पर लिंक खोलें, Watch Live 3D चुनें और फिर Enter VR चुनें। वीडियो देखते समय StereoShift खुला रखें।";
+"Open the link on your headset, choose Watch Live 3D, then Headset 3D. Keep StereoShift open while watching." = "हेडसेट पर लिंक खोलें, Watch Live 3D चुनें और फिर Headset 3D चुनें। वीडियो देखते समय StereoShift खुला रखें।";
 
 "Sharing selected iPhone photos and videos" = "iPhone की चुनी हुई फ़ोटो और वीडियो शेयर हो रहे हैं";
 "Sharing your limited Photos library" = "सीमित ऐक्सेस वाली फ़ोटो लाइब्रेरी शेयर हो रही है";
@@ -332,3 +332,16 @@
 "Limited access" = "सीमित ऐक्सेस";
 "Full library access" = "पूरी लाइब्रेरी का ऐक्सेस";
 "Library access is unavailable. You can still choose individual items." = "लाइब्रेरी का ऐक्सेस उपलब्ध नहीं है। आप अब भी अलग-अलग आइटम चुन सकते हैं।";
+"Add to Web Share" = "वेब शेयर में जोड़ें";
+"Allow Photos access to browse iPhone Photos on the shared webpage." = "शेयर किए गए वेबपेज पर iPhone की तस्वीरें देखने के लिए फ़ोटो का ऐक्सेस दें।";
+"Manage Shared Photos" = "शेयर की गई फ़ोटो प्रबंधित करें";
+"All allowed photos and videos" = "अनुमति वाली सभी फ़ोटो और वीडियो";
+"Selected photos and videos" = "चुनी गई फ़ोटो और वीडियो";
+"iOS Photos permission" = "iOS में फ़ोटो की अनुमति";
+"Photos access is off" = "फ़ोटो का ऐक्सेस बंद है";
+"Only items allowed in iOS can appear on the webpage." = "वेबपेज पर केवल वही आइटम दिख सकते हैं जिनकी अनुमति iOS में दी गई है।";
+"Enable Public Link" = "सार्वजनिक लिंक चालू करें";
+"Enable public link?" = "सार्वजनिक लिंक चालू करें?";
+"Turn Off Public Link" = "सार्वजनिक लिंक बंद करें";
+"People outside your local network can open this link. Anyone who opens it must enter the 4-digit PIN to view your shared photos and videos." = "आपके स्थानीय नेटवर्क से बाहर के लोग भी यह लिंक खोल सकते हैं। आपके शेयर किए गए फ़ोटो और वीडियो देखने के लिए लिंक खोलने वाले हर व्यक्ति को 4 अंकों का पिन दर्ज करना होगा।";
+"Web Share requires an active subscription or a lifetime purchase." = "वेब शेयर के लिए सक्रिय सदस्यता या आजीवन खरीद ज़रूरी है।";

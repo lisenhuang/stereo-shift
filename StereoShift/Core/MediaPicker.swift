@@ -131,7 +131,7 @@ enum MediaPicker {
             throw StereoPipelineError.spatialImagePairUnavailable
         }
 
-        let (leftIndex, rightIndex) = spatialStereoIndices(from: source, imageCount: imageCount)
+        let (leftIndex, rightIndex) = spatialStereoIndices(from: source, imageCount: imageCount) ?? (0, 1)
 
         guard
             let left = loadOrientedSpatialImage(from: source, index: leftIndex),
@@ -193,8 +193,8 @@ enum MediaPicker {
         }
     }
 
-    private static func spatialStereoIndices(from source: CGImageSource, imageCount: Int) -> (left: Int, right: Int) {
-        let defaultPair = (left: 0, right: 1)
+    static func spatialStereoIndices(from source: CGImageSource, imageCount: Int) -> (left: Int, right: Int)? {
+        guard imageCount >= 2 else { return nil }
 
         if
             let allProperties = CGImageSourceCopyProperties(source, nil) as? [CFString: Any],
@@ -229,8 +229,12 @@ enum MediaPicker {
                 continue
             }
 
-            let isLeft = boolValue(from: properties[kCGImagePropertyGroupImageIsLeftImage])
-            let isRight = boolValue(from: properties[kCGImagePropertyGroupImageIsRightImage])
+            let groups = properties[kCGImagePropertyGroups] as? [[CFString: Any]] ?? []
+            let group = properties[kCGImagePropertyGroups] as? [CFString: Any] ?? groups.first {
+                $0[kCGImagePropertyGroupType] as? String == kCGImagePropertyGroupTypeStereoPair as String
+            }
+            let isLeft = boolValue(from: (group ?? properties)[kCGImagePropertyGroupImageIsLeftImage])
+            let isRight = boolValue(from: (group ?? properties)[kCGImagePropertyGroupImageIsRightImage])
 
             if isLeft, leftByFlag == nil {
                 leftByFlag = index
@@ -245,7 +249,7 @@ enum MediaPicker {
             }
         }
 
-        return defaultPair
+        return nil
     }
 
     private static func isValidStereoIndexPair(left: Int, right: Int, imageCount: Int) -> Bool {

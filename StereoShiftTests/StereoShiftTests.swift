@@ -3,7 +3,7 @@ import Testing
 @testable import StereoShift
 
 struct StereoShiftTests {
-    @Test func processingSizeRespects720pLimit() async throws {
+    @Test func processingSizeRespectsLongEdgeLimit() async throws {
         let size = VideoProcessor.processingSize(for: CGSize(width: 1920, height: 1080), maxDimension: 720)
 
         #expect(size.width == 720)

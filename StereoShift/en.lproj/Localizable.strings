@@ -309,7 +309,7 @@
 
 "Share Live 3D Video" = "Share Live 3D Video";
 "Stop Live Video" = "Stop Live Video";
-"Open the link on your headset, choose Watch Live 3D, then Enter VR. Keep StereoShift open while watching." = "Open the link on your headset, choose Watch Live 3D, then Enter VR. Keep StereoShift open while watching.";
+"Open the link on your headset, choose Watch Live 3D, then Headset 3D. Keep StereoShift open while watching." = "Open the link on your headset, choose Watch Live 3D, then Headset 3D. Keep StereoShift open while watching.";
 
 "Sharing selected iPhone photos and videos" = "Sharing selected iPhone photos and videos";
 "Sharing your limited Photos library" = "Sharing your limited Photos library";
@@ -332,3 +332,16 @@
 "Limited access" = "Limited access";
 "Full library access" = "Full library access";
 "Library access is unavailable. You can still choose individual items." = "Library access is unavailable. You can still choose individual items.";
+"Add to Web Share" = "Add to Web Share";
+"Allow Photos access to browse iPhone Photos on the shared webpage." = "Allow Photos access to browse iPhone Photos on the shared webpage.";
+"Manage Shared Photos" = "Manage Shared Photos";
+"All allowed photos and videos" = "All allowed photos and videos";
+"Selected photos and videos" = "Selected photos and videos";
+"iOS Photos permission" = "iOS Photos permission";
+"Photos access is off" = "Photos access is off";
+"Only items allowed in iOS can appear on the webpage." = "Only items allowed in iOS can appear on the webpage.";
+"Enable Public Link" = "Enable Public Link";
+"Enable public link?" = "Enable public link?";
+"Turn Off Public Link" = "Turn Off Public Link";
+"People outside your local network can open this link. Anyone who opens it must enter the 4-digit PIN to view your shared photos and videos." = "People outside your local network can open this link. Anyone who opens it must enter the 4-digit PIN to view your shared photos and videos.";
+"Web Share requires an active subscription or a lifetime purchase." = "Web Share requires an active subscription or a lifetime purchase.";

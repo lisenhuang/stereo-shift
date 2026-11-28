@@ -1,5 +1,7 @@
 import Combine
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 import Network
 import Photos
 import os
@@ -14,11 +16,15 @@ import UIKit
 #endif
 
 final class GalleryWebServer: ObservableObject {
-    @Published private(set) var photosSource: PhotoWebSourceLabel?
+    var offersPhotoLibrary: Bool { queue.sync { photos != nil } }
+    @Published private(set) var sharedPhotoIDs: [String]?
+    private let photoPreferences: UserDefaults
+    private static let sharedPhotoIDsKey = "webShareSelectedPhotoIdentifiers"
+    private var photoScopeVersion = UUID()
     @Published private(set) var isSharingLiveVideo = false
     @Published private(set) var isRunning = false
     @Published private(set) var hostAddress: String?
-    @Published private(set) var publicLink: WebShareLinkState = .connecting
+    @Published private(set) var publicLink: WebShareLinkState = .off
     @Published private(set) var accessPIN: String = GalleryWebServer.loadOrCreateAccessPIN()
     @Published var errorMessage: String?
 
@@ -43,8 +49,11 @@ final class GalleryWebServer: ObservableObject {
     private var liveOnly = false
     private var photos: PhotoWebShare?
     private var photoObserver: PhotoWebLibraryObserver?
-    private var photosCanPlayVideo = false
+    private var hasWebShareAccess = false
+    private var awaitingRenewal = false // Confined to queue.
     private var photoTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+    private var galleryImageTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+    private lazy var galleryPreviews = PhotoWebShare(depthEstimator: DepthEstimator(), strength: 0.8, options: Stereo3DOptions())
     private var livePhotoID: UUID?
     private var liveViewerCookie: String?
     private var liveConnection: NWConnection?
@@ -67,7 +76,9 @@ final class GalleryWebServer: ObservableObject {
     private static let legacyAuthPath = "/auth"
     private static let maxFailedAuthAttempts = 10
 
-    init(runTunnel: @escaping GalleryQuickTunnel.Runner = GalleryQuickTunnel.run, localAddress: @escaping () -> String? = GalleryWebServer.localShareIPv4Address) {
+    init(runTunnel: @escaping GalleryQuickTunnel.Runner = GalleryQuickTunnel.run, localAddress: @escaping () -> String? = GalleryWebServer.localShareIPv4Address, photoPreferences: UserDefaults = .standard) {
+        self.photoPreferences = photoPreferences
+        self.sharedPhotoIDs = photoPreferences.stringArray(forKey: Self.sharedPhotoIDsKey)
         self.runTunnel = runTunnel
         self.localAddress = localAddress
 #if canImport(UIKit)
@@ -106,21 +117,23 @@ final class GalleryWebServer: ObservableObject {
     func restoreLocalSharingAfterBackground() {
         guard isRunning else { return }
         localRecoveryTask?.cancel()
-        // Wi-Fi and the hotspot bridge can take a moment to return after unlock.
-        // A hotspot-only change need not trigger the phone's default path monitor.
-        localRecoveryTask = Task { @MainActor [weak self] in
-            let delays = [1, 2, 4, 8, 16]
-            for delay in delays {
-                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
-                guard let self, self.isRunning, !Task.isCancelled else { return }
-                if self.hostAddress != nil { break }
-                if delay == delays.last { self.localRecoveryTask = nil }
-                self.refreshShareNetworkStatus(rebind: true)
-            }
-            self?.localRecoveryTask = nil
-        }
-        // Suspension can invalidate a listener even when its advertised IP stays the same.
+        localRecoveryTask = nil
         refreshShareNetworkStatus(rebind: true)
+        scheduleLocalRecovery()
+    }
+
+    private func scheduleLocalRecovery() {
+        guard isRunning, localRecoveryTask == nil else { return }
+        localRecoveryTask = Task { @MainActor [weak self] in
+            var delay = 1
+            while true {
+                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                guard let self, self.isRunning else { return }
+                if self.hostAddress != nil { self.localRecoveryTask = nil; return }
+                self.refreshShareNetworkStatus(rebind: true)
+                delay = min(delay * 2, 30)
+            }
+        }
     }
 
     func resetAccessPIN() {
@@ -140,9 +153,8 @@ final class GalleryWebServer: ObservableObject {
     }
 
     @MainActor
-    func shareLiveVideo(_ source: LiveWebVideo, access: SubscriptionManager) {
-        guard access.canAccessVideo else { return }
-        if photosSource != nil { stop() }
+    func shareLiveVideo(_ source: LiveWebVideo) {
+        guard hasWebShareAccess else { return }
         let startingNewShare = !isRunning
         queue.sync {
             cancelLivePlayback()
@@ -153,48 +165,67 @@ final class GalleryWebServer: ObservableObject {
         if startingNewShare { start() }
     }
 
-    @MainActor
-    @discardableResult
-    func startPhotos(_ share: PhotoWebShare, access: SubscriptionManager) -> Bool {
-        guard !isRunning, share.isAvailable else { return false }
-        let canPlay = access.canAccessVideo
+    func startGallery(photos library: PhotoWebShare? = nil) {
+        guard hasWebShareAccess, !isRunning else { return }
         queue.sync {
-            photos = share
-            photosCanPlayVideo = canPlay
-        }
-        switch share.source {
-        case .selected: photosSource = .selection
-        case .library(let consent):
-            photosSource = consent == .limited ? .limited : .library
-            let observer = PhotoWebLibraryObserver { [weak self] in self?.refreshPhotoAccess() }
-            photoObserver = observer
-            PHPhotoLibrary.shared().register(observer)
+            library?.selectedIDs = sharedPhotoIDs.map(Set.init)
+            photos = library
         }
         start()
-        return true
+        refreshPhotoAccess()
     }
 
-    func updateVideoAccess(_ allowed: Bool) {
+    func setSharedPhotoIDs(_ ids: [String]?) {
+        guard ids != sharedPhotoIDs else { return }
+        let allowed = ids.map(Set.init)
         queue.sync {
-            photosCanPlayVideo = allowed
-            if !allowed, photos != nil { cancelLivePlayback() }
+            photos?.selectedIDs = allowed
+            photoScopeVersion = UUID()
+            cancelPhotoRequests()
+            checkPhotoRequests()
         }
-        if !allowed { removeLiveVideo() }
+        photoPreferences.set(ids, forKey: Self.sharedPhotoIDsKey)
+        sharedPhotoIDs = ids
+    }
+
+    func updateWebShareAccess(_ allowed: Bool?) {
+        hasWebShareAccess = allowed == true
+        queue.sync {
+            let pending = allowed == nil
+            guard awaitingRenewal != pending else { return }
+            awaitingRenewal = pending
+            if pending {
+                cancelPhotoRequests()
+                cancelLivePlayback()
+                for task in galleryImageTasks.values { task.cancel() }
+                galleryImageTasks.removeAll()
+                for connection in connections.values { connection.cancel() }
+            }
+        }
+        if allowed == false && isRunning { stop() }
     }
 
     func refreshPhotoAccess() {
-        queue.async {
-            guard let photos = self.photos else { return }
-            guard photos.isAvailable else {
-                self.cancelPhotoRequests()
-                self.cancelLivePlayback()
-                DispatchQueue.main.async {
-                    if self.queue.sync(execute: { self.photos === photos }) { self.stop() }
+        guard offersPhotoLibrary else { return }
+        if photoObserver == nil, PhotoWebShare.permitsBrowsing(PHPhotoLibrary.authorizationStatus(for: .readWrite)) {
+            let observer = PhotoWebLibraryObserver { [weak self] in
+                self?.queue.async { [weak self] in
+                    if PHPhotoLibrary.authorizationStatus(for: .readWrite) == .limited {
+                        self?.photoScopeVersion = UUID()
+                    }
+                    self?.checkPhotoRequests()
                 }
-                return
             }
-            if let id = self.livePhotoID, photos.item(id) == nil { self.cancelLivePlayback() }
+            photoObserver = observer
+            PHPhotoLibrary.shared().register(observer)
         }
+        queue.async { self.checkPhotoRequests() }
+    }
+
+    private func checkPhotoRequests() {
+        guard let photos else { return }
+        if !photos.isAvailable { cancelPhotoRequests() }
+        if let id = livePhotoID, photos.item(id) == nil { cancelLivePlayback() }
     }
 
     private func cancelPhotoRequests() {
@@ -218,7 +249,6 @@ final class GalleryWebServer: ObservableObject {
 
     private func cancelLivePlayback() {
         liveTask?.cancel()
-        liveTask = nil
         livePhotoID = nil
         liveViewerCookie = nil
         if let liveConnection {
@@ -228,7 +258,7 @@ final class GalleryWebServer: ObservableObject {
         liveConnection = nil
     }
 
-    func start() {
+    private func start() {
         guard !isRunning else { return }
         let id = UUID()
         let pin = Self.loadOrCreateAccessPIN()
@@ -244,12 +274,11 @@ final class GalleryWebServer: ObservableObject {
         isRunning = true
         acquireScreenAwakeLockIfNeeded()
         refreshShareNetworkStatus()
-        retryPublicLink()
+        scheduleLocalRecovery()
     }
 
-    func retryPublicLink() {
-        guard let id = shareSessionID else { return }
-        stopTunnel()
+    func enablePublicLink() {
+        guard let id = shareSessionID, publicLink == .off || publicLink == .unavailable else { return }
         let attempt = UUID()
         tunnelAttempt = attempt
         publicLink = .connecting
@@ -296,6 +325,11 @@ final class GalleryWebServer: ObservableObject {
         }
     }
 
+    func disablePublicLink() {
+        stopTunnel()
+        publicLink = .off
+    }
+
     private func publicLinkFailed() {
         stopTunnel()
         publicLink = .unavailable
@@ -319,18 +353,18 @@ final class GalleryWebServer: ObservableObject {
             PHPhotoLibrary.shared().unregisterChangeObserver(observer)
             photoObserver = nil
         }
-        photosSource = nil
         localRecoveryTask?.cancel()
         localRecoveryTask = nil
-        stopTunnel()
+        disablePublicLink()
         shareSessionID = nil
         stopLocalListeners()
         // Take this barrier before returning so late requests cannot use the old session.
         queue.sync {
             servingID = nil
+            for task in galleryImageTasks.values { task.cancel() }
+            galleryImageTasks.removeAll()
             cancelPhotoRequests()
             photos = nil
-            photosCanPlayVideo = false
             cancelLivePlayback()
             liveVideo = nil
             liveOnly = false
@@ -338,11 +372,10 @@ final class GalleryWebServer: ObservableObject {
         }
         isRunning = false
         isSharingLiveVideo = false
-        publicLink = .connecting
         releaseScreenAwakeLockIfNeeded()
     }
 
-    private func stopLocalListeners() {
+    private func stopLocalListeners(keepConnections: Bool = false) {
         httpListener?.cancel()
         httpsListener?.cancel()
         httpListener = nil
@@ -351,6 +384,7 @@ final class GalleryWebServer: ObservableObject {
         hostAddress = nil
         queue.sync {
             localGeneration = nil
+            guard !keepConnections else { return }
             for key in Array(connections.keys) where !tunnelConnections.contains(key) {
                 connections.removeValue(forKey: key)?.cancel()
             }
@@ -371,8 +405,10 @@ final class GalleryWebServer: ObservableObject {
         guard isRunning else { return }
         let address = localAddress()
         guard rebind || address != listenerAddress else { return }
-        stopLocalListeners()
-        guard let address else { return }
+        // Replacing the listening sockets after foregrounding does not require
+        // disconnecting an authenticated video already streaming on the same interface.
+        stopLocalListeners(keepConnections: rebind && address != nil && address == listenerAddress)
+        guard let address else { scheduleLocalRecovery(); return }
         do {
             let generation = UUID()
             let https = try Self.makeHTTPSParameters()
@@ -399,6 +435,7 @@ final class GalleryWebServer: ObservableObject {
                             }
                         case .waiting:
                             self.hostAddress = nil
+                            self.scheduleLocalRecovery()
                         case .failed(let error):
                             self.localListenersFailed(error)
                         default: break
@@ -408,7 +445,8 @@ final class GalleryWebServer: ObservableObject {
                 listener.newConnectionHandler = { [weak self] connection in
                     guard let self, self.localGeneration == generation else { connection.cancel(); return }
                     self.handle(connection: connection, publicShare: false) { request in
-                        guard self.localGeneration == generation else { return GalleryHTTPResponse(410) }
+                        // Existing connections survive a rebind on the same interface.
+                        // A stop or address change removes them before another request is read.
                         if isTLS { return self.route(request) }
                         let url = "https://\(address)\(request.pathAndQuery)"
                         return GalleryHTTPResponse(200, Self.httpUpgradeHTML(httpsURL: url),
@@ -424,9 +462,8 @@ final class GalleryWebServer: ObservableObject {
 
     private func localListenersFailed(_ error: Error) {
         stopLocalListeners()
-        if localRecoveryTask == nil {
-            errorMessage = Self.describe(error: error)
-        }
+        Self.logger.notice("Local listener interrupted: \(error.localizedDescription, privacy: .public)")
+        scheduleLocalRecovery()
     }
 
     private func handle(connection: NWConnection, publicShare: Bool, respond: @escaping (GalleryHTTPRequest) -> GalleryHTTPResponse) {
@@ -437,6 +474,7 @@ final class GalleryWebServer: ObservableObject {
             switch state {
             case .failed, .cancelled:
                 if let active = self?.liveConnection, ObjectIdentifier(active) == key { self?.cancelLivePlayback() }
+                self?.galleryImageTasks.removeValue(forKey: key)?.cancel()
                 self?.photoTasks.removeValue(forKey: key)?.cancel()
                 self?.connections.removeValue(forKey: key)
                 self?.tunnelConnections.remove(key)
@@ -447,53 +485,52 @@ final class GalleryWebServer: ObservableObject {
         var received = Data()
         let delimiter = Data("\r\n\r\n".utf8)
 
-        func receiveNextChunk() {
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, isComplete, error in
-                guard let self else {
-                    connection.cancel()
-                    return
-                }
-
-                if let _ = error {
-                    connection.cancel()
-                    return
-                }
-
-                if let data, !data.isEmpty {
-                    received.append(data)
-                }
-
-                if received.range(of: delimiter) != nil {
-                    guard self.connections[key] != nil else { connection.cancel(); return }
-                    let request = GalleryHTTPRequest.parse(data: received)
-                    let response: GalleryHTTPResponse
-                    if let request {
-                        if request.method != "GET" && request.method != "HEAD" {
-                            response = GalleryHTTPResponse(405)
-                        } else {
-                            response = respond(request)
-                        }
-                    } else {
-                        response = GalleryHTTPResponse(400)
-                    }
-                    self.send(response, headOnly: request?.method == "HEAD", on: connection, viewerCookie: request?.headers["cookie"])
-                    return
-                }
-
-                if isComplete || received.count > 128 * 1024 {
+        // Reuse local HTTPS connections for thumbnails and full photos. Starting a new
+        // certificate handshake on every image is particularly costly on headset browsers.
+        var requestsServed = 0
+        func readRequest() {
+            guard self.connections[key] != nil else { connection.cancel(); return }
+            if let range = received.range(of: delimiter) {
+                let header = Data(received[..<range.upperBound])
+                received.removeSubrange(..<range.upperBound)
+                guard let request = GalleryHTTPRequest.parse(data: header) else {
                     self.send(GalleryHTTPResponse(400), headOnly: false, on: connection)
                     return
                 }
-
-                receiveNextChunk()
+                guard request.method == "GET" || request.method == "HEAD" else {
+                    self.send(GalleryHTTPResponse(405), headOnly: false, on: connection)
+                    return
+                }
+                requestsServed += 1
+                let reuse = !publicShare && request.isHTTP11 && requestsServed < 32 &&
+                    request.headers["connection"]?.lowercased().contains("close") != true &&
+                    request.headers["transfer-encoding"] == nil && (request.headers["content-length"] ?? "0") == "0"
+                self.send(respond(request), headOnly: request.method == "HEAD", on: connection,
+                          viewerCookie: request.headers["cookie"], nextRequest: reuse ? readRequest : nil)
+                return
+            }
+            guard received.count < 128 * 1024 else { connection.cancel(); return }
+            let timeout = DispatchWorkItem { [weak connection] in connection?.cancel() }
+            self.queue.asyncAfter(deadline: .now() + 20, execute: timeout)
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, _, error in
+                timeout.cancel()
+                guard let self, self.connections[key] != nil, error == nil, let data, !data.isEmpty else {
+                    connection.cancel()
+                    return
+                }
+                received.append(data)
+                readRequest()
             }
         }
 
-        receiveNextChunk()
+        readRequest()
     }
 
     private func route(_ request: GalleryHTTPRequest, publicShare: Bool = false) -> GalleryHTTPResponse {
         guard servingID != nil else { return GalleryHTTPResponse(410) }
+        if awaitingRenewal {
+            return GalleryHTTPResponse(503, "Checking the renewed subscription.", headers: ["Retry-After": "2"])
+        }
         if request.path == Self.authPath || request.path == Self.legacyAuthPath {
             return handlePINAttempt(request.queryItems["pin"] ?? "", publicShare: publicShare)
         }
@@ -506,26 +543,30 @@ final class GalleryWebServer: ObservableObject {
         }
         switch request.path {
         case "/":
-            return GalleryHTTPResponse(200, Self.galleryHTML, headers: ["Content-Type": "text/html; charset=utf-8"])
+            let html = Self.galleryHTML(offersPhotos: photos != nil, showPhotos: photos != nil && request.queryItems["source"] == "photos", liveOnly: liveOnly)
+            return GalleryHTTPResponse(200, html, headers: ["Content-Type": "text/html; charset=utf-8"])
+        case "/api/photos-access":
+            guard photos != nil else { return GalleryHTTPResponse(404) }
+            return GalleryHTTPResponse(200, photoAccessVersion())
         case "/api/items":
             return itemsJSON(request)
         default:
-            if let photos {
+            if request.path.hasPrefix("/photos/") {
+                guard let photos, photos.isAvailable else { return GalleryHTTPResponse(403) }
                 let parts = request.path.split(separator: "/", omittingEmptySubsequences: false)
-                guard parts.count == 3, parts[0].isEmpty, parts[1] == "thumb" || parts[1] == "media",
-                      let id = UUID(uuidString: String(parts[2])), let item = photos.item(id) else {
+                guard parts.count == 4, parts[2] == "thumb" || parts[2] == "media",
+                      let id = UUID(uuidString: String(parts[3])), let item = photos.item(id) else {
                     return GalleryHTTPResponse(404)
                 }
-                let thumbnail = parts[1] == "thumb"
-                if !thumbnail && item.isVideo && !photosCanPlayVideo { return GalleryHTTPResponse(403) }
+                let thumbnail = parts[2] == "thumb"
                 if request.method == "HEAD" {
-                    return GalleryHTTPResponse(photoHeadContentType: !thumbnail && item.isVideo ? "video/mp4" : "image/jpeg")
+                    return GalleryHTTPResponse(photoHeadContentType: !thumbnail && item.mediaType == .video ? "video/mp4" : "image/jpeg")
                 }
                 return GalleryHTTPResponse(photoRequest: .init(id: id, item: item, thumbnail: thumbnail, request: request))
             }
             if request.path.hasPrefix("/live/") {
                 guard let liveVideo, request.path == liveVideo.path else { return GalleryHTTPResponse(404) }
-                return GalleryHTTPResponse(liveVideo: liveVideo)
+                return GalleryHTTPResponse(liveVideo: liveVideo, startSeconds: request.playbackStart)
             }
             guard !liveOnly else { return GalleryHTTPResponse(404) }
             let isThumb = request.path.hasPrefix("/thumb/")
@@ -538,6 +579,24 @@ final class GalleryWebServer: ObservableObject {
                     let bytes = offset == 0 && length == jpeg.count ? jpeg : jpeg.subdata(in: Int(offset)..<Int(offset + length))
                     return GalleryResponseBody(bytes)
                 }
+            }
+            if item.type == .image,
+               let source = CGImageSourceCreateWithURL(item.url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+               let identifier = CGImageSourceGetType(source) as String?, let type = UTType(identifier) {
+                // Existing imports can have a JPEG extension even when Photos supplied HEIC bytes.
+                if type == .jpeg || type == .png {
+                    let preview = request.queryItems["preview"]
+                    let eyeLimit = preview == "compact" ? PhotoWebShare.compactEyeLimit : PhotoWebShare.previewEyeLimit
+                    let size = PhotoWebShare.uprightPixelSize(source, at: 0)
+                    let limit = PhotoWebShare.previewPixelLimit(for: size, eyeLimit: eyeLimit, packed: true)
+                    if preview != "compact" && (preview != "screen" || max(size.width, size.height) <= CGFloat(limit)) {
+                        return fileResponse(item.url, request: request, mime: type.preferredMIMEType)
+                    }
+                    if request.method == "HEAD" { return GalleryHTTPResponse(photoHeadContentType: "image/jpeg") }
+                    return GalleryHTTPResponse(galleryImage: item.url, request: request, packedPreviewLimit: limit)
+                }
+                if request.method == "HEAD" { return GalleryHTTPResponse(photoHeadContentType: "image/jpeg") }
+                return GalleryHTTPResponse(galleryImage: item.url, request: request)
             }
             return fileResponse(item.url, request: request)
         }
@@ -601,19 +660,28 @@ final class GalleryWebServer: ObservableObject {
         return false
     }
 
+    private func photoAccessVersion() -> String {
+        photoScopeVersion.uuidString + "-" + String(PHPhotoLibrary.authorizationStatus(for: .readWrite).rawValue)
+    }
+
     private func itemsJSON(_ request: GalleryHTTPRequest) -> GalleryHTTPResponse {
         let offset = max(Int(request.queryItems["offset"] ?? "") ?? 0, 0)
         let limit = min(max(Int(request.queryItems["limit"] ?? "") ?? 200, 1), 500)
 
+        let kind = request.queryItems["kind"].flatMap(GalleryMediaType.init(rawValue:))
         do {
-            if let photos {
-                guard photos.isAvailable else { return GalleryHTTPResponse(403) }
-                let page = photos.page(offset: offset, limit: limit, canPlayVideo: photosCanPlayVideo)
-                let payload = GalleryPayload(liveVideoPath: nil, liveOnly: false, photos: true, items: page.items, hasMore: page.hasMore)
+            if request.queryItems["source"] == "photos" {
+                guard let photos else { return GalleryHTTPResponse(403) }
+                guard photos.isAvailable else {
+                    return GalleryHTTPResponse(403, headers: ["X-Photo-Access-Version": photoAccessVersion()])
+                }
+                let page = photos.page(offset: offset, limit: limit, kind: kind)
+                let payload = GalleryPayload(liveVideoPath: nil, liveOnly: false, photos: true, photoAccessVersion: photoAccessVersion(), items: page.items, hasMore: page.hasMore)
                 return GalleryHTTPResponse(200, ["Content-Type": "application/json; charset=utf-8"],
                                            body: GalleryResponseBody(try JSONEncoder().encode(payload)))
             }
-            let allItems = liveOnly ? [] : try AppGalleryLibrary.loadItemsForWeb()
+            let savedItems = liveOnly ? [] : try AppGalleryLibrary.loadItemsForWeb()
+            let allItems = kind.map { type in savedItems.filter { $0.type == type } } ?? savedItems
             let slice = allItems.dropFirst(offset).prefix(limit)
             var payloadItems: [GalleryPayloadItem] = []
             payloadItems.reserveCapacity(slice.count)
@@ -653,12 +721,12 @@ final class GalleryWebServer: ObservableObject {
         return AppGalleryLibrary.itemForWeb(named: decodedID)
     }
 
-    private func fileResponse(_ url: URL, request: GalleryHTTPRequest) -> GalleryHTTPResponse {
+    private func fileResponse(_ url: URL, request: GalleryHTTPRequest, mime: String? = nil) -> GalleryHTTPResponse {
         do {
             // Measure and stream the same open file.
             let file = try FileHandle(forReadingFrom: url)
             let size = Int64(try file.seekToEnd())
-            return try byteResponse(request, size: size, contentType: Self.contentType(for: url) ?? "application/octet-stream") {
+            return try byteResponse(request, size: size, contentType: mime ?? Self.contentType(for: url) ?? "application/octet-stream") {
                 try GalleryResponseBody(file: file, offset: $0, length: $1)
             }
         } catch {
@@ -685,7 +753,44 @@ final class GalleryWebServer: ObservableObject {
         return GalleryHTTPResponse(status, headers, body: body, length: length)
     }
 
-    private func send(_ response: GalleryHTTPResponse, headOnly: Bool, on connection: NWConnection, viewerCookie: String? = nil) {
+    private func send(_ response: GalleryHTTPResponse, headOnly: Bool, on connection: NWConnection, viewerCookie: String? = nil, nextRequest: (() -> Void)? = nil) {
+        if let image = response.galleryImage {
+            let key = ObjectIdentifier(connection)
+            guard galleryImageTasks.count < 2 else {
+                send(GalleryHTTPResponse(503, headers: ["Retry-After": "1"]), headOnly: false, on: connection)
+                return
+            }
+            let previews = photos ?? galleryPreviews
+            galleryImageTasks[key] = Task.detached(priority: .userInitiated) { [weak self] in
+                let result: GalleryHTTPResponse
+                do {
+                    let preview: CGImage
+                    if let limit = image.packedPreviewLimit {
+                        let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                            kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: limit]
+                        guard let source = CGImageSourceCreateWithURL(image.url as CFURL, nil),
+                              let scaled = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+                            throw StereoPipelineError.photoDecodingFailed
+                        }
+                        preview = scaled
+                    } else {
+                        let input = try Data(contentsOf: image.url, options: .mappedIfSafe)
+                        preview = try await previews.previewImage(data: input, filename: image.url.lastPathComponent,
+                            spatial: false, input: .auto, eyeLimit: image.request.queryItems["preview"] == "compact" ? PhotoWebShare.compactEyeLimit : PhotoWebShare.previewEyeLimit)
+                    }
+                    let jpeg = try AppGalleryLibrary.jpegData(for: preview)
+                    result = GalleryHTTPResponse(200, ["Content-Type": "image/jpeg"], body: GalleryResponseBody(jpeg))
+                } catch { result = GalleryHTTPResponse(422, "The iPhone could not prepare this image.") }
+                guard let self, !Task.isCancelled else { return }
+                self.queue.async {
+                    guard self.galleryImageTasks.removeValue(forKey: key) != nil, self.connections[key] != nil,
+                          self.servingID != nil, self.isAuthorized(request: image.request),
+                          AppGalleryLibrary.itemForWeb(named: image.url.lastPathComponent) != nil else { connection.cancel(); return }
+                    self.send(result, headOnly: false, on: connection, nextRequest: nextRequest)
+                }
+            }
+            return
+        }
         if let selection = response.photoRequest, let photos {
             let key = ObjectIdentifier(connection)
             guard photoTasks.count < 8 else {
@@ -694,41 +799,59 @@ final class GalleryWebServer: ObservableObject {
             }
             // Reserve the encoder before an iCloud download. A slow older selection
             // must not replace the newer video when its asset eventually arrives.
-            if !selection.thumbnail && selection.item.isVideo,
+            if !selection.thumbnail && selection.item.mediaType == .video,
                !claimLivePlayback(on: connection, viewerCookie: viewerCookie, photoID: selection.id) { return }
             photoTasks[key] = Task.detached(priority: .userInitiated) { [weak self] in
                 let resolved: GalleryHTTPResponse
-                do { resolved = try await photos.response(for: selection.item, thumbnail: selection.thumbnail) }
-                catch { resolved = GalleryHTTPResponse(404, "This item is unavailable on the iPhone.") }
+                do {
+                    let query = selection.request.queryItems
+                    resolved = try await photos.response(for: selection.item, thumbnail: selection.thumbnail,
+                        input: WebStereoInput(rawValue: query["layout"] ?? "") ?? .auto, compact: query["preview"] == "compact")
+                }
+                catch {
+                    Self.logger.notice("Web Share media preparation failed: \(error.localizedDescription, privacy: .private)")
+                    let message: String
+                    if let issue = error as? StereoPipelineError, selection.item.mediaType == .image {
+                        switch issue {
+                        case .spatialImagePairUnavailable: message = "The spatial photo has no readable left and right views."
+                        case .photoDecodingFailed, .mediaDecodingFailed: message = "Photos could not supply a readable image for this preview."
+                        default: message = "The iPhone could not render a stereo preview of this photo."
+                        }
+                    } else {
+                        message = "The iPhone could not prepare this item."
+                    }
+                    resolved = GalleryHTTPResponse(422, message)
+                }
                 guard let self, !Task.isCancelled else { return }
                 self.queue.async {
                     guard self.photoTasks.removeValue(forKey: key) != nil, self.connections[key] != nil,
                           self.servingID != nil, self.photos === photos, self.isAuthorized(request: selection.request),
                           photos.item(selection.id) != nil else { connection.cancel(); return }
                     if let video = resolved.liveVideo {
-                        guard self.photosCanPlayVideo else {
-                            self.send(GalleryHTTPResponse(403), headOnly: false, on: connection)
-                            return
-                        }
-                        self.sendLiveVideo(video, headOnly: false, on: connection, viewerCookie: viewerCookie, photoID: selection.id)
-                    } else { self.send(resolved, headOnly: false, on: connection) }
+                        self.sendLiveVideo(video, headOnly: false, on: connection, viewerCookie: viewerCookie, photoID: selection.id, startSeconds: selection.request.playbackStart)
+                    } else { self.send(resolved, headOnly: false, on: connection, nextRequest: nextRequest) }
                 }
             }
             return
         }
         if let video = response.liveVideo {
-            sendLiveVideo(video, headOnly: headOnly, on: connection, viewerCookie: viewerCookie)
+            sendLiveVideo(video, headOnly: headOnly, on: connection, viewerCookie: viewerCookie, startSeconds: response.startSeconds)
             return
         }
         var headers = response.headers
         if !response.omitContentLength { headers["Content-Length"] = String(response.length) }
-        headers["Connection"] = "close"
+        headers["Connection"] = nextRequest == nil ? "close" : "keep-alive"
         let lines = headers.map { "\($0.key): \($0.value)" }.joined(separator: "\r\n")
         let head = "HTTP/1.1 \(response.status) \(HTTPURLResponse.localizedString(forStatusCode: response.status))\r\n\(lines)\r\n\r\n"
         func sendNext(_ error: NWError?) {
-            guard error == nil, !headOnly, response.body.remaining > 0,
-                  connections[ObjectIdentifier(connection)] != nil,
-                  let data = try? response.body.read() else { connection.cancel(); return }
+            guard error == nil, connections[ObjectIdentifier(connection)] != nil else { connection.cancel(); return }
+            if headOnly || response.body.remaining == 0 {
+                if let nextRequest { nextRequest(); return }
+                connection.send(content: nil, contentContext: .finalMessage, isComplete: true,
+                                completion: .contentProcessed { _ in connection.cancel() })
+                return
+            }
+            guard let data = try? response.body.read() else { connection.cancel(); return }
             connection.send(content: data, completion: .contentProcessed(sendNext))
         }
         connection.send(content: Data(head.utf8), completion: .contentProcessed(sendNext))
@@ -748,28 +871,49 @@ final class GalleryWebServer: ObservableObject {
         return true
     }
 
-    private func sendLiveVideo(_ video: LiveWebVideo, headOnly: Bool, on connection: NWConnection, viewerCookie: String?, photoID: UUID? = nil) {
+    private func sendLiveVideo(_ video: LiveWebVideo, headOnly: Bool, on connection: NWConnection, viewerCookie: String?, photoID: UUID? = nil, startSeconds: Double = 0) {
         if !headOnly, !claimLivePlayback(on: connection, viewerCookie: viewerCookie, photoID: photoID) { return }
-        let headers = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nCache-Control: private, no-store\r\nAccept-Ranges: none\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        func headers(contentType: String, duration: Double? = nil) -> Data {
+            let timeline = duration.map { "X-Video-Duration: \($0)\r\n" } ?? ""
+            return Data("HTTP/1.1 200 OK\r\nContent-Type: \(contentType)\r\n\(timeline)Cache-Control: private, no-store\r\nAccept-Ranges: none\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".utf8)
+        }
         if headOnly {
-            connection.send(content: Data(headers.utf8), completion: .contentProcessed { _ in connection.cancel() })
+            Task {
+                let duration = try? await video.asset.load(.duration).seconds
+                connection.send(content: headers(contentType: "video/mp4", duration: duration),
+                                completion: .contentProcessed { _ in connection.cancel() })
+            }
             return
         }
+        // A seek or another selection can arrive while the old decoder and writer are
+        // draining. Keep one conversion alive at a time, including across stop/start.
+        let previous = liveTask
         liveTask = Task.detached(priority: .userInitiated) {
             defer { connection.cancel() }
+            await previous?.value
             do {
-                try await Self.write(Data(headers.utf8), on: connection)
+                try Task.checkCancellation()
+                let duration = try await video.asset.load(.duration).seconds
+                guard startSeconds.isFinite, startSeconds >= 0, startSeconds < duration else {
+                    try await Self.write(Data("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8), on: connection)
+                    return
+                }
+                let audio = try await video.asset.loadTracks(withMediaType: .audio).first
+                let codecs = audio == nil ? LiveWebEncoder.videoCodec : LiveWebEncoder.videoCodec + ",mp4a.40.2"
+                try await Self.write(headers(contentType: "video/mp4; codecs=\"\(codecs)\"", duration: duration), on: connection)
                 try Task.checkCancellation()
                 let encoder = LiveWebEncoder()
-                let producer = encoder.start(video)
-                defer { producer.cancel() }
-                for try await fragment in encoder.fragments {
-                    try Task.checkCancellation()
-                    var chunk = Data((String(fragment.count, radix: 16) + "\r\n").utf8)
-                    chunk.append(fragment)
-                    chunk.append(contentsOf: "\r\n".utf8)
-                    try await Self.write(chunk, on: connection)
-                    encoder.didSend(fragment.count)
+                try await withThrowingTaskGroup(of: Void.self) { group in
+                    group.addTask { await encoder.produce(video, from: startSeconds) }
+                    defer { group.cancelAll() }
+                    for try await fragment in encoder.fragments {
+                        try Task.checkCancellation()
+                        var chunk = Data((String(fragment.count, radix: 16) + "\r\n").utf8)
+                        chunk.append(fragment)
+                        chunk.append(contentsOf: "\r\n".utf8)
+                        try await Self.write(chunk, on: connection)
+                        encoder.didSend(fragment.count)
+                    }
                 }
                 try Task.checkCancellation()
                 try await Self.write(Data("0\r\n\r\n".utf8), on: connection)
@@ -1567,13 +1711,23 @@ final class GalleryWebServer: ObservableObject {
             .replacingOccurrences(of: "'", with: "&#39;")
     }
 
-    private static let galleryHTML = """
+    static func galleryHTML(offersPhotos: Bool, showPhotos: Bool, liveOnly: Bool) -> String {
+        let title = liveOnly ? "StereoShift Live 3D" : showPhotos ? "iPhone Photos" : "StereoShift In-App Gallery"
+        let subtitle = liveOnly ? "Watch the selected video as your iPhone converts it to 3D." : showPhotos
+            ? "Open a photo or video to preview it in 3D." : "Browse your converted photos and videos."
+        let navigation = offersPhotos ? """
+        <nav class="sources" aria-label="Media source">
+          <a href="/" \(showPhotos ? "" : "aria-current=\"page\"")>In-App Gallery</a>
+          <a href="/?source=photos" \(showPhotos ? "aria-current=\"page\"" : "")>iPhone Photos</a>
+        </nav>
+        """ : ""
+        return """
 <!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>StereoShift In-App Gallery</title>
+  <title>\(title)</title>
   <style>
     :root {
       --bg: #060b1a;
@@ -1700,6 +1854,11 @@ final class GalleryWebServer: ObservableObject {
       flex-wrap: wrap;
       align-items: center;
     }
+
+    .theme-picker[hidden] { display: none; }
+    .sources { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 18px; }
+    .sources a { padding: 10px 16px; border: 1px solid var(--btn-outline-border); border-radius: 10px; color: var(--muted); text-decoration: none; font-weight: 600; }
+    .sources a[aria-current] { color: var(--text); background: var(--card); border-color: var(--accent); }
 
     .theme-picker {
       display: flex;
@@ -1874,6 +2033,16 @@ final class GalleryWebServer: ObservableObject {
       flex-wrap: wrap;
     }
 
+    .media-filter { margin: 12px 0; width: fit-content; }
+    .media-filter[hidden], .step[hidden] { display: none; }
+    .view-modes { display: inline-flex; padding: 2px; border: 1px solid var(--viewer-divider); border-radius: 12px; }
+    .view-modes button { padding: 7px 10px; background: transparent; }
+    .view-modes [aria-pressed="true"] { background: var(--btn-outline-bg); box-shadow: inset 0 0 0 1px var(--viewer-divider); }
+    .viewer-stage { min-height: 0; overflow: auto; }
+    .viewer-navigation { display: flex; justify-content: center; gap: 12px; }
+    .step { min-height: 44px; margin: 6px 0; padding: 0 16px; }
+    .step:disabled { opacity: .4; }
+    .viewer-actions { flex-wrap: wrap; }
     .viewer-title {
       font-size: 14px;
       color: var(--viewer-title-text);
@@ -1917,6 +2086,15 @@ final class GalleryWebServer: ObservableObject {
       display: block;
       border-radius: 10px;
     }
+
+    .viewer video {
+      width: 100%;
+      object-fit: contain;
+      max-height: min(70vh, calc(100vh - 150px));
+    }
+
+    .stream-controls:not([hidden]) { display: flex; align-items: center; gap: 10px; padding: 8px 12px 0; }
+    .stream-controls input { min-width: 0; flex: 1; accent-color: var(--accent); }
 
     .viewer-foot {
       border-top: 1px solid var(--viewer-divider);
@@ -2004,8 +2182,8 @@ final class GalleryWebServer: ObservableObject {
   <div class="shell">
     <section class="hero">
       <div>
-        <h1 class="title">StereoShift In-App Gallery</h1>
-        <p class="subtitle">Browse your local converted photos and videos.</p>
+        <h1 class="title">\(title)</h1>
+        <p class="subtitle">\(subtitle)</p>
       </div>
       <div class="actions">
         <div class="theme-picker">
@@ -2019,8 +2197,13 @@ final class GalleryWebServer: ObservableObject {
       </div>
     </section>
 
+    \(navigation)
     <button id="liveButton" class="btn-primary" hidden>Watch Live 3D</button>
-    <p class="hint">Tip: Use a VR browser on a headset for the full VR entry flow.</p>
+    <label class="theme-picker media-filter" \(liveOnly ? "hidden" : "")>Show
+      <select id="mediaFilter" aria-label="Filter media">
+        <option value="">All media</option><option value="image">Photos</option><option value="video">Videos</option>
+      </select>
+    </label>
     <div id="errorBanner" class="error"></div>
 
     <div id="grid" class="grid"></div>
@@ -2036,12 +2219,34 @@ final class GalleryWebServer: ObservableObject {
       <div class="viewer-head">
         <div id="viewerTitle" class="viewer-title"></div>
         <div class="viewer-actions">
-          <button id="vrButton" class="btn-primary">Enter VR</button>
+          \(showPhotos ? """
+          <label class="theme-picker">Input layout
+            <select id="inputLayout">
+              <option value="auto">Auto-detect</option>
+              <option value="sideBySide">Side-by-side</option>
+              <option value="mono">2D</option>
+            </select>
+          </label>
+          """ : "")
+          <div class="view-modes" role="group" aria-label="Viewing mode">
+            <button id="sbsButton" aria-pressed="true">Side by side</button>
+            <button id="vrButton" aria-pressed="false">Headset 3D</button>
+          </div>
           <button id="closeButton" class="btn-outline">Close</button>
         </div>
       </div>
-      <div id="viewerBody" class="viewer-body"></div>
+      <div class="viewer-stage">
+        <div id="viewerBody" class="viewer-body"></div>
+      </div>
       <div class="viewer-foot">
+        <div class="viewer-navigation" role="group" aria-label="Media navigation">
+          <button id="previousItem" class="step btn-outline" aria-label="Previous item" hidden>‹ Previous</button>
+          <button id="nextItem" class="step btn-outline" aria-label="Next item" hidden>Next ›</button>
+        </div>
+        <div id="directControls" class="stream-controls" hidden>
+          <button id="directPlay" class="btn-outline">Play</button>
+          <input id="directSeek" type="range" min="0" max="0" step="0.05" value="0" aria-label="Playback position">
+        </div>
         <div id="viewerTime" class="viewer-time hidden">00:00 / 00:00</div>
       </div>
     </div>
@@ -2062,9 +2267,14 @@ final class GalleryWebServer: ObservableObject {
       offset: 0,
       limit: 120,
       hasMore: false,
-      activeItem: null
+      activeItem: null,
+      items: [],
+      index: -1,
+      kind: ''
+
     };
 
+    const source = '\(showPhotos ? "photos" : "gallery")';
     const liveButton = document.getElementById('liveButton');
     liveButton.onclick = () => openViewer({ id: 'Live 3D Video', type: 'video', mediaPath: state.livePath, live: true });
     const grid = document.getElementById('grid');
@@ -2083,6 +2293,26 @@ final class GalleryWebServer: ObservableObject {
     const closeButton = document.getElementById('closeButton');
     const vrButton = document.getElementById('vrButton');
     let previewVideoElement = null;
+    let previewRequest = null;
+    let previewURL = null;
+    let previewReady = false;
+    const sbsButton = document.getElementById('sbsButton');
+    const previousButton = document.getElementById('previousItem');
+    const nextButton = document.getElementById('nextItem');
+    const filter = document.getElementById('mediaFilter');
+
+    filter.addEventListener('change', () => { state.kind = filter.value; resetAndLoad(); });
+    previousButton.onclick = () => navigateItem(-1);
+    nextButton.onclick = () => navigateItem(1);
+    sbsButton.onclick = () => xrRuntime.session?.end();
+    document.addEventListener('keydown', event => {
+      if (!state.activeItem || dialogBackdrop.classList.contains('show') ||
+          event.target.closest('input, select, video, textarea') || event.altKey || event.metaKey || event.ctrlKey) return;
+      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+        event.preventDefault();
+        navigateItem(event.key === 'ArrowLeft' ? -1 : 1);
+      }
+    });
 
     refreshButton.addEventListener('click', () => resetAndLoad());
     loadMoreButton.addEventListener('click', () => loadItems());
@@ -2095,7 +2325,6 @@ final class GalleryWebServer: ObservableObject {
 
     const xrRuntime = {
       session: null,
-      mode: null,
       refSpace: null,
       canvas: null,
       gl: null,
@@ -2118,10 +2347,17 @@ final class GalleryWebServer: ObservableObject {
       overlayNeedsUpload: false,
       overlayLastText: '',
       mediaElement: null,
+      projectionBinding: null,
+      projectionFramebuffer: null,
+      videoFrameCallback: null,
+      presentedFrames: null,
       sourceType: null,
-      modelMatrix: null,
       planeDistance: 3.0,
       zoom: 1.0,
+      leftLatch: 0,
+      hoverMask: 0,
+      mediaWidth: 3.6, mediaHeight: 2,
+      scrub: null, nextToolbarRefresh: 0,
       rightStickSeekLatch: 0,
       rightStickButtonPressed: false,
       lastXRFrameTimeSec: 0
@@ -2181,7 +2417,7 @@ final class GalleryWebServer: ObservableObject {
     }
 
     async function maybeRedirectToSecureVR() {
-      if (window.location.protocol !== 'http:') {
+      if (window.isSecureContext || window.location.protocol !== 'http:') {
         return;
       }
 
@@ -2191,10 +2427,7 @@ final class GalleryWebServer: ObservableObject {
 
       let xrLooksSupported = false;
       try {
-        xrLooksSupported = await navigator.xr.isSessionSupported('immersive-vr');
-        if (!xrLooksSupported) {
-          xrLooksSupported = await navigator.xr.isSessionSupported('immersive-ar');
-        }
+        xrLooksSupported = await navigator.xr.isSessionSupported('immersive-ar');
       } catch (_) {
         xrLooksSupported = false;
       }
@@ -2223,68 +2456,20 @@ final class GalleryWebServer: ObservableObject {
       dialogBackdrop.setAttribute('aria-hidden', 'true');
     }
 
-    async function immersiveModeSupported(mode) {
-      if (!navigator.xr || !navigator.xr.isSessionSupported) {
-        return false;
-      }
-
-      try {
-        return await navigator.xr.isSessionSupported(mode);
-      } catch (_) {
-        return false;
-      }
+    function syncNavigation() {
+      const listed = state.index >= 0;
+      previousButton.hidden = nextButton.hidden = !listed;
+      previousButton.disabled = !listed || state.index === 0;
+      nextButton.disabled = !listed || (state.index + 1 >= state.items.length && !state.hasMore);
+      if (xrRuntime.gl) updateXRToolbar(viewerTime.classList.contains('hidden') ? '' : viewerTime.textContent);
     }
 
-    async function detectXRContext() {
-      const hasXR = Boolean(navigator.xr);
-      const hasSessionSupportCheck = hasXR && typeof navigator.xr.isSessionSupported === 'function';
-      const immersiveVR = await immersiveModeSupported('immersive-vr');
-      const immersiveAR = await immersiveModeSupported('immersive-ar');
-      const immersiveSupported = immersiveVR || immersiveAR;
-      const secureContext = window.isSecureContext === true;
-      return {
-        hasXR,
-        hasSessionSupportCheck,
-        immersiveSupported,
-        immersiveVR,
-        immersiveAR,
-        secureContext
-      };
-    }
-
-    function ensureActiveItemForXR() {
-      if (!state.activeItem) {
-        showDialog('Open an SBS image or video first, then tap Enter VR.', 'No Media Selected');
-        return false;
-      }
-      return true;
-    }
-
-    async function requestXRSession(xrContext) {
-      if (!navigator.xr || !navigator.xr.requestSession) {
-        throw new Error('This browser does not expose WebXR session APIs.');
-      }
-
-      if (!xrContext.secureContext) {
-        throw new Error('WebXR requires HTTPS secure context. Accept the certificate warning, then reload.');
-      }
-
-      const preferredModes = [];
-      if (xrContext.immersiveVR) preferredModes.push('immersive-vr');
-      if (xrContext.immersiveAR) preferredModes.push('immersive-ar');
-      if (preferredModes.length === 0) preferredModes.push('immersive-vr', 'immersive-ar');
-
-      let lastError;
-      for (const mode of preferredModes) {
-        try {
-          const session = await navigator.xr.requestSession(mode, { requiredFeatures: ['local'] });
-          return { session, mode };
-        } catch (error) {
-          lastError = error;
-        }
-      }
-
-      throw lastError || new Error('Unable to start immersive XR session.');
+    async function navigateItem(direction) {
+      const current = state.activeItem;
+      const index = state.index + direction;
+      if (!current || state.index < 0 || index < 0) return;
+      if (index >= state.items.length && state.hasMore) await loadItems();
+      if (state.activeItem === current && state.items[index]) openViewer(state.items[index]);
     }
 
     function createShader(gl, type, source) {
@@ -2318,73 +2503,6 @@ final class GalleryWebServer: ObservableObject {
       gl.deleteShader(vertexShader);
       gl.deleteShader(fragmentShader);
       return program;
-    }
-
-    async function prepareXRMediaSource(item) {
-      if (item.live) {
-        const video = previewVideoElement;
-        if (!video || video.readyState < 2) throw new Error('Wait for the first 3D frame, then enter VR.');
-        await video.play();
-        return { type: 'video', element: video };
-      }
-      if (item.type === 'video') {
-        const video = document.createElement('video');
-        video.src = item.mediaPath;
-        video.loop = true;
-        video.controls = false;
-        video.muted = false;
-        video.defaultMuted = false;
-        video.volume = 1.0;
-        video.playsInline = true;
-        video.crossOrigin = 'anonymous';
-        video.setAttribute('playsinline', 'true');
-        video.setAttribute('webkit-playsinline', 'true');
-        video.preload = 'auto';
-
-        await new Promise((resolve, reject) => {
-          const onLoaded = () => {
-            cleanup();
-            resolve();
-          };
-          const onError = () => {
-            cleanup();
-            reject(new Error('Unable to load video for XR session.'));
-          };
-          const cleanup = () => {
-            video.removeEventListener('loadeddata', onLoaded);
-            video.removeEventListener('error', onError);
-          };
-
-          video.addEventListener('loadeddata', onLoaded);
-          video.addEventListener('error', onError);
-        });
-
-        try {
-          await video.play();
-        } catch (_) {
-          video.muted = true;
-          try {
-            await video.play();
-            video.muted = false;
-            video.defaultMuted = false;
-          } catch (_) {
-            throw new Error('Unable to autoplay video texture in XR. Interact with the page and try again.');
-          }
-        }
-
-        return { type: 'video', element: video };
-      }
-
-      const preview = viewerBody.querySelector('img');
-      if (state.activeItem === item && preview) {
-        await preview.decode();
-        return { type: 'image', element: preview };
-      }
-      const image = new Image();
-      image.crossOrigin = 'anonymous';
-      image.src = item.mediaPath;
-      await image.decode();
-      return { type: 'image', element: image };
     }
 
     function mediaEyeAspect(source) {
@@ -2454,9 +2572,9 @@ final class GalleryWebServer: ObservableObject {
       return Math.sign(value) * normalized;
     }
 
-    function quadPositions(halfWidth, halfHeight, centerY = 0) {
-      const top = centerY + halfHeight;
-      const bottom = centerY - halfHeight;
+    function quadPositions(halfWidth, halfHeight) {
+      const top = halfHeight;
+      const bottom = -halfHeight;
       return new Float32Array([
         -halfWidth, bottom, 0,
          halfWidth, bottom, 0,
@@ -2482,52 +2600,80 @@ final class GalleryWebServer: ObservableObject {
       context.closePath();
     }
 
-    function renderStereoTimeOverlay(canvas, context, labelText) {
-      const width = canvas.width;
-      const height = canvas.height;
-      const half = width * 0.5;
-      context.clearRect(0, 0, width, height);
+    // Canvas coordinates are per eye. Drawing and controller targeting use the same rectangles.
+    const panel = {width: 2.1, gap: .18, pixels: 512, rows: 160};
+    const panelHeight = panel.width * panel.rows / panel.pixels;
+    const playControl = 3, seekControl = 4, videoSurface = 5;
+    const seekArea = {x: 120, y: 4, w: 388, h: 66};
+    const railStart = seekArea.x + 12, railEnd = seekArea.x + seekArea.w - 12;
+    function navigationRow(y) {
+      return ['‹  Previous', 'Side by side', 'Next  ›'].map((label, id) => ({
+        id, label, x: id * panel.pixels / 3 + 4, y, w: panel.pixels / 3 - 8, h: 64
+      }));
+    }
+    const photoButtons = navigationRow(8);
+    const videoButtons = [...navigationRow(88), {id: playControl, x: 4, y: 4, w: 108, h: 66}];
 
-      const insetX = Math.round(half * 0.075);
-      const insetY = Math.round(height * 0.13);
-      const panelWidth = Math.round(half - (insetX * 2));
-      const panelHeight = Math.round(height - (insetY * 2));
-      const radius = Math.round(Math.min(panelHeight * 0.44, 30));
-      const text = labelText && labelText.trim().length > 0 ? labelText : '00:00 / 00:00';
-
-      for (let panel = 0; panel < 2; panel += 1) {
-        const x = panel * half + insetX;
-        const y = insetY;
-
-        drawRoundedRectPath(context, x, y, panelWidth, panelHeight, radius);
-        context.fillStyle = 'rgba(4, 10, 22, 0.66)';
-        context.fill();
-
-        drawRoundedRectPath(context, x, y, panelWidth, panelHeight, radius);
-        context.strokeStyle = 'rgba(188, 211, 255, 0.7)';
-        context.lineWidth = 3;
-        context.stroke();
-
-        context.font = '700 48px "SF Pro Text", "Segoe UI", sans-serif';
-        context.textAlign = 'center';
-        context.textBaseline = 'middle';
-        context.fillStyle = '#eaf2ff';
-        context.fillText(text, x + (panelWidth * 0.5), y + (panelHeight * 0.5));
-      }
+    function toolbarCenterY() {
+      const height = xrRuntime.videoLayer?.height ?? xrRuntime.mediaHeight * xrRuntime.zoom;
+      return -height / 2 - panel.gap - panelHeight / 2;
     }
 
-    function updateXRVideoTimeOverlay(labelText) {
-      if (!xrRuntime.overlayCanvas || !xrRuntime.overlayContext) {
-        return;
-      }
+    function playbackTimeline(video) {
+      const stream = livePlayback?.video === video ? livePlayback : null;
+      return {position: stream ? stream.position : video.currentTime, duration: stream?.duration || video.duration};
+    }
 
-      const nextText = labelText && labelText.trim().length > 0 ? labelText : '00:00 / 00:00';
-      if (xrRuntime.overlayLastText === nextText) {
-        return;
+    function updateXRToolbar(message) {
+      const {overlayCanvas: canvas, overlayContext: context, mediaElement, sourceType, hoverMask, scrub} = xrRuntime;
+      if (!context) return;
+      const video = sourceType === 'video' ? mediaElement : null;
+      const buttons = video ? videoButtons : photoButtons;
+      const timeline = video && playbackTimeline(video);
+      const seekable = Number.isFinite(timeline?.duration) && timeline.duration > 0;
+      const fraction = seekable ? clamp(scrub?.fraction ?? timeline.position / timeline.duration, 0, 1) : 0;
+      const thumb = Math.round(railStart + fraction * (railEnd - railStart));
+      const time = video ? formatVideoTime(scrub && seekable ? fraction * timeline.duration : timeline.position) +
+        ' / ' + (seekable ? formatVideoTime(timeline.duration) : '…') : message;
+      const key = [sourceType, time, thumb, seekable, video?.paused, previousButton.disabled, nextButton.disabled, hoverMask].join('|');
+      if (key === xrRuntime.overlayLastText) return;
+      xrRuntime.overlayLastText = key;
+      context.clearRect(0, 0, canvas.width, canvas.height);
+      context.textAlign = 'center';
+      context.textBaseline = 'middle';
+      context.font = '600 21px sans-serif';
+      for (let eye = 0; eye < 2; eye++) {
+        context.save();
+        context.translate(eye * panel.pixels, 0);
+        for (const button of buttons) {
+          drawRoundedRectPath(context, button.x, button.y, button.w, button.h, 12);
+          context.fillStyle = hoverMask & (1 << button.id) ? '#285ea5' : 'rgba(12,18,30,.94)';
+          context.fill();
+          const disabled = button.id === 0 && previousButton.disabled || button.id === 2 && nextButton.disabled;
+          context.fillStyle = disabled ? '#838992' : 'white';
+          context.fillText(button.label ?? (video?.paused ? 'Play' : 'Pause'), button.x + button.w / 2, button.y + button.h / 2);
+        }
+        if (video) {
+          drawRoundedRectPath(context, seekArea.x, seekArea.y, seekArea.w, seekArea.h, 12);
+          context.fillStyle = hoverMask & (1 << seekControl) ? '#24456a' : 'rgba(12,18,30,.94)';
+          context.fill();
+          context.fillStyle = 'white';
+          context.fillText(time, (railStart + railEnd) / 2, 23);
+          context.fillStyle = '#738297';
+          context.fillRect(railStart, 48, railEnd - railStart, 6);
+          if (seekable) {
+            context.fillStyle = '#8ccaff';
+            context.fillRect(railStart, 48, thumb - railStart, 6);
+            context.beginPath();
+            context.arc(thumb, 51, 7, 0, 2 * Math.PI);
+            context.fill();
+          }
+        } else if (message) {
+          context.fillStyle = 'white';
+          context.fillText(message, panel.pixels / 2, 110);
+        }
+        context.restore();
       }
-
-      renderStereoTimeOverlay(xrRuntime.overlayCanvas, xrRuntime.overlayContext, nextText);
-      xrRuntime.overlayLastText = nextText;
       xrRuntime.overlayNeedsUpload = true;
     }
 
@@ -2566,12 +2712,20 @@ final class GalleryWebServer: ObservableObject {
         return;
       }
 
+      if (video !== previewVideoElement && video !== xrRuntime.mediaElement) return;
       showVideoTimeLabel();
-      const current = formatVideoTime(video.currentTime || 0);
-      const total = video.dataset.live ? 'Live 3D' : formatVideoTime(video.duration);
+      const stream = livePlayback?.video === video ? livePlayback : null;
+      const {position, duration: length} = playbackTimeline(video);
+      const current = formatVideoTime(position || 0);
+      const total = Number.isFinite(length) ? formatVideoTime(length) : '…';
+      if (stream && !directControls.hidden) {
+        directSeek.max = length || 0;
+        if (!directSeek.matches(':active')) directSeek.value = position;
+        directPlay.textContent = video.paused ? 'Play' : 'Pause';
+      }
       const labelText = `${current} / ${total}`;
       viewerTime.textContent = labelText;
-      updateXRVideoTimeOverlay(labelText);
+      updateXRToolbar(labelText);
     }
 
     function seekVideoBy(secondsDelta) {
@@ -2580,7 +2734,11 @@ final class GalleryWebServer: ObservableObject {
       }
 
       const video = xrRuntime.mediaElement;
-      if (video.dataset.live || !Number.isFinite(video.duration) || video.duration <= 0) {
+      if (livePlayback?.video === video) {
+        livePlayback.seek(livePlayback.position + secondsDelta);
+        return;
+      }
+      if (!Number.isFinite(video.duration) || video.duration <= 0) {
         return;
       }
 
@@ -2595,7 +2753,9 @@ final class GalleryWebServer: ObservableObject {
       }
 
       const video = xrRuntime.mediaElement;
-      if (video.paused) {
+      if (video.ended && livePlayback?.video === video) {
+        livePlayback.seek(0, true);
+      } else if (video.paused) {
         video.play().catch(() => {});
       } else {
         video.pause();
@@ -2637,6 +2797,13 @@ final class GalleryWebServer: ObservableObject {
         : (1 / 72);
       xrRuntime.lastXRFrameTimeSec = frameTimeSec;
 
+      const left = Array.from(frame.session.inputSources).find(input => input.handedness === 'left')?.gamepad;
+      const axis = left?.axes.length >= 4 ? left.axes[2] : left?.axes[0] || 0;
+      if (Math.abs(axis) < .35) xrRuntime.leftLatch = 0;
+      else if (Math.abs(axis) > .78 && xrRuntime.leftLatch !== Math.sign(axis)) {
+        xrRuntime.leftLatch = Math.sign(axis);
+        navigateItem(xrRuntime.leftLatch);
+      }
       const gamepad = rightControllerGamepad(frame);
       if (!gamepad) {
         xrRuntime.rightStickSeekLatch = 0;
@@ -2665,7 +2832,7 @@ final class GalleryWebServer: ObservableObject {
       const horizontalIntent = rawAbsX > 0.18 && rawAbsX >= (rawAbsY + intentMargin);
       const verticalIntent = rawAbsY > 0.18 && rawAbsY >= (rawAbsX + intentMargin);
 
-      if (xrRuntime.sourceType === 'video' && horizontalIntent && rawAbsX < 0.68) {
+      if (xrRuntime.sourceType === 'video' && !livePlayback && horizontalIntent && rawAbsX < 0.68) {
         const video = xrRuntime.mediaElement;
         const duration = Number.isFinite(video?.duration) && video.duration > 0 ? video.duration : 120;
         const scrubSpeed = clamp(duration * 0.18, 10, 90);
@@ -2682,7 +2849,8 @@ final class GalleryWebServer: ObservableObject {
         }
 
         if (direction !== 0 && xrRuntime.rightStickSeekLatch !== direction) {
-          seekVideoBy(direction * 10);
+          if (xrRuntime.sourceType === 'image') navigateItem(direction);
+          else seekVideoBy(direction * 10);
           xrRuntime.rightStickSeekLatch = direction;
         }
 
@@ -2705,12 +2873,57 @@ final class GalleryWebServer: ObservableObject {
       xrRuntime.rightStickButtonPressed = stickClickPressed;
     }
 
-    function setupXRRenderer(gl, eyeAspect) {
+    // Draw a narrow solid beam and a tip in controller space. The last component
+    // selects the distance along the tracked ray, so both eyes see one world-space pointer.
+    function makePointerRenderer(gl) {
+      const program = createProgram(gl,
+        'attribute vec4 point; uniform mat4 mvp; uniform float distanceToTip; void main(){ gl_Position=mvp*vec4(point.xyz-vec3(0.,0.,point.w*distanceToTip),1.); }',
+        'precision mediump float; uniform vec3 color; void main(){ gl_FragColor=vec4(color,1.); }');
+      const vertices = [];
+      const sides = 8;
+      function ring(i, radius, t) {
+        const a = i * 2 * Math.PI / sides;
+        return [radius * Math.cos(a), radius * Math.sin(a), 0, t];
+      }
+      for (let i = 0; i < sides; i++) {
+        const a = ring(i, .003, 0), b = ring(i+1, .003, 0);
+        const c = ring(i, .003, 1), d = ring(i+1, .003, 1);
+        const e = ring(i, .022, 1), f = ring(i+1, .022, 1);
+        vertices.push(...a,...b,...c, ...b,...d,...c, ...e,...f,0,0,.022,1, ...f,...e,0,0,-.022,1);
+      }
+      const buffer = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(vertices), gl.STATIC_DRAW);
+      return { program, buffer, count: vertices.length / 4, point: gl.getAttribLocation(program,'point'),
+        mvp: gl.getUniformLocation(program,'mvp'), length: gl.getUniformLocation(program,'distanceToTip'),
+        color: gl.getUniformLocation(program,'color') };
+    }
+
+    function drawXRPointers(gl, viewProjection, pointers) {
+      if (!pointers.length) return;
+      const pen = xrRuntime.pointerRenderer;
+      gl.useProgram(pen.program);
+      gl.disableVertexAttribArray(xrRuntime.positionLocation);
+      gl.disableVertexAttribArray(xrRuntime.texCoordLocation);
+      gl.bindBuffer(gl.ARRAY_BUFFER, pen.buffer);
+      gl.enableVertexAttribArray(pen.point);
+      gl.vertexAttribPointer(pen.point, 4, gl.FLOAT, false, 0, 0);
+      for (const pointer of pointers) {
+        gl.uniformMatrix4fv(pen.mvp, false, mat4Multiply(viewProjection, pointer.matrix));
+        gl.uniform1f(pen.length, pointer.length);
+        if (pointer.control >= 0) gl.uniform3f(pen.color, 1, .73, .12);
+        else gl.uniform3f(pen.color, .08, .84, .98);
+        gl.drawArrays(gl.TRIANGLES, 0, pen.count);
+      }
+      gl.disableVertexAttribArray(pen.point);
+    }
+
+    function setupXRRenderer(gl) {
       const vertexShader = `
         attribute vec3 a_position;
         attribute vec2 a_texCoord;
         uniform mat4 u_mvp;
-        varying vec2 v_uv;
+        varying mediump vec2 v_uv;
         void main() {
           v_uv = a_texCoord;
           gl_Position = u_mvp * vec4(a_position, 1.0);
@@ -2719,7 +2932,7 @@ final class GalleryWebServer: ObservableObject {
 
       const fragmentShader = `
         precision mediump float;
-        varying vec2 v_uv;
+        varying mediump vec2 v_uv;
         uniform sampler2D u_texture;
         uniform float u_eye;
         void main() {
@@ -2729,16 +2942,6 @@ final class GalleryWebServer: ObservableObject {
         }
       `;
 
-      const safeAspect = Number.isFinite(eyeAspect) && eyeAspect > 0 ? eyeAspect : (16 / 9);
-      const planeDistance = 3.0;
-      const planeHeight = 2.2;
-      const planeWidth = Math.max(1.2, Math.min(4.2, planeHeight * safeAspect));
-      const halfWidth = planeWidth * 0.5;
-      const halfHeight = planeHeight * 0.5;
-      const overlayWidth = Math.max(1.24, Math.min(3.3, planeWidth * 0.68));
-      const overlayHeight = Math.max(0.22, Math.min(0.36, planeHeight * 0.13));
-      const overlayCenterY = -halfHeight - 0.18 - (overlayHeight * 0.5);
-
       const program = createProgram(gl, vertexShader, fragmentShader);
       const positionBuffer = gl.createBuffer();
       const texCoordBuffer = gl.createBuffer();
@@ -2747,16 +2950,13 @@ final class GalleryWebServer: ObservableObject {
       const overlayTexCoordBuffer = gl.createBuffer();
       const overlayTexture = gl.createTexture();
       const overlayCanvas = document.createElement('canvas');
-      overlayCanvas.width = 1024;
-      overlayCanvas.height = 160;
+      overlayCanvas.width = panel.pixels * 2;
+      overlayCanvas.height = panel.rows;
       const overlayContext = overlayCanvas.getContext('2d');
 
       if (!positionBuffer || !texCoordBuffer || !texture || !overlayPositionBuffer || !overlayTexCoordBuffer || !overlayTexture || !overlayContext) {
         throw new Error('Unable to allocate XR renderer resources.');
       }
-
-      const positions = quadPositions(halfWidth, halfHeight, 0);
-      const overlayPositions = quadPositions(overlayWidth * 0.5, overlayHeight * 0.5, overlayCenterY);
 
       const texCoords = new Float32Array([
         0, 0, 1, 0, 0, 1,
@@ -2764,7 +2964,7 @@ final class GalleryWebServer: ObservableObject {
       ]);
 
       gl.bindBuffer(gl.ARRAY_BUFFER, positionBuffer);
-      gl.bufferData(gl.ARRAY_BUFFER, positions, gl.STATIC_DRAW);
+      gl.bufferData(gl.ARRAY_BUFFER, quadPositions(1, 1), gl.DYNAMIC_DRAW);
 
       gl.bindBuffer(gl.ARRAY_BUFFER, texCoordBuffer);
       gl.bufferData(gl.ARRAY_BUFFER, texCoords, gl.STATIC_DRAW);
@@ -2777,7 +2977,7 @@ final class GalleryWebServer: ObservableObject {
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
 
       gl.bindBuffer(gl.ARRAY_BUFFER, overlayPositionBuffer);
-      gl.bufferData(gl.ARRAY_BUFFER, overlayPositions, gl.STATIC_DRAW);
+      gl.bufferData(gl.ARRAY_BUFFER, quadPositions(panel.width / 2, panelHeight / 2), gl.STATIC_DRAW);
 
       gl.bindBuffer(gl.ARRAY_BUFFER, overlayTexCoordBuffer);
       gl.bufferData(gl.ARRAY_BUFFER, texCoords, gl.STATIC_DRAW);
@@ -2793,8 +2993,6 @@ final class GalleryWebServer: ObservableObject {
       const textureLocation = gl.getUniformLocation(program, 'u_texture');
       const eyeLocation = gl.getUniformLocation(program, 'u_eye');
       const mvpLocation = gl.getUniformLocation(program, 'u_mvp');
-
-      renderStereoTimeOverlay(overlayCanvas, overlayContext, '00:00 / 00:00');
 
       return {
         program,
@@ -2813,15 +3011,80 @@ final class GalleryWebServer: ObservableObject {
         textureLocation,
         eyeLocation,
         mvpLocation,
-        vertexCount: 6,
-        modelMatrix: mat4Translation(0, 0, -planeDistance),
-        planeDistance
+        vertexCount: 6, pointerRenderer: makePointerRenderer(gl),
+        planeDistance: 3
       };
     }
 
     function uploadMediaTexture(gl, texture, mediaElement) {
       gl.bindTexture(gl.TEXTURE_2D, texture);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, mediaElement);
+    }
+
+    // Quest can present the decoded SBS stream directly through the XR compositor.
+    // The transparent WebGL layer above it contains the toolbar and controller rays.
+    function attachXRVideoLayer(video, width, height) {
+      const xr = xrRuntime;
+      // Keep live Photos playback on the same decoded-frame path across headsets.
+      // A native media quad owns its own presentation cadence and does not run our texture updates.
+      if (video.dataset.live === 'true' || !xr.projectionBinding || !window.XRMediaBinding || !window.XRRigidTransform) return false;
+      let layer;
+      try {
+        layer = new XRMediaBinding(xr.session).createQuadLayer(video, { space: xr.refSpace,
+          transform: new XRRigidTransform({z: -xr.planeDistance}), layout: 'stereo-left-right',
+          width: width * xr.zoom, height: height * xr.zoom });
+        xr.session.updateRenderState({layers: [layer, xr.glLayer]});
+        xr.videoLayer = layer;
+        return true;
+      } catch (_) {
+        layer?.destroy?.();
+        return false;
+      }
+    }
+
+    function releaseXRMedia() {
+      const xr = xrRuntime;
+      if (xr.videoLayer) {
+        try { xr.session.updateRenderState({layers: [xr.glLayer]}); } catch (_) {}
+        xr.videoLayer.destroy?.();
+        xr.videoLayer = null;
+      }
+      if (xr.videoFrameCallback != null) xr.mediaElement?.cancelVideoFrameCallback?.(xr.videoFrameCallback);
+      xr.scrub = null;
+      xr.videoFrameCallback = xr.presentedFrames = null;
+      xr.videoFrame = null;
+      xr.mediaElement = null;
+      xr.sourceType = null;
+    }
+
+    function trackDecodedFrames(video) {
+      if (!video.requestVideoFrameCallback) return;
+      const presented = (_, metadata) => {
+        if (xrRuntime.mediaElement !== video) return;
+        xrRuntime.presentedFrames = metadata.presentedFrames;
+        xrRuntime.videoFrameCallback = video.requestVideoFrameCallback(presented);
+      };
+      xrRuntime.videoFrameCallback = video.requestVideoFrameCallback(presented);
+    }
+
+    function uploadDecodedVideo(gl, video, now) {
+      if (video.readyState < 2 || !video.videoWidth) return;
+      const previous = xrRuntime.videoFrame;
+      const quality = xrRuntime.presentedFrames == null ? video.getVideoPlaybackQuality?.() : null;
+      const count = xrRuntime.presentedFrames ?? (quality ? quality.totalVideoFrames - (quality.droppedVideoFrames || 0) : undefined);
+      const changed = !previous || previous.count !== count;
+      const changedAt = changed ? now : previous.changedAt;
+      if (!changed && previous.width === video.videoWidth && previous.height === video.videoHeight) {
+        if (previous.time === video.currentTime) return;
+        previous.time = video.currentTime;
+        // Immersive sessions can batch or suspend DOM frame notifications. Follow the
+        // advancing media clock when they stall, and refresh immediately after a paused seek.
+        if (!video.paused && ((count != null && now - changedAt < 100) || now - previous.uploadedAt < 1000 / 30)) return;
+      }
+      // Full HTMLVideoElement uploads use the browser's video texture path. Subimage
+      // updates of this same texture can synchronously copy the entire decoded SBS frame.
+      uploadMediaTexture(gl, xrRuntime.texture, video);
+      xrRuntime.videoFrame = {count, changedAt, time: video.currentTime, uploadedAt: now, width: video.videoWidth, height: video.videoHeight};
     }
 
     function drawTexturedPlane(gl, eye, mvpMatrix, positionBuffer, texCoordBuffer, texture, vertexCount) {
@@ -2847,6 +3110,7 @@ final class GalleryWebServer: ObservableObject {
 
     function onXRFrame(_time, frame) {
       const session = frame.session;
+      if (session !== xrRuntime.session) return;
       session.requestAnimationFrame(onXRFrame);
 
       const pose = frame.getViewerPose(xrRuntime.refSpace);
@@ -2854,28 +3118,71 @@ final class GalleryWebServer: ObservableObject {
         return;
       }
 
+      const oldZoom = xrRuntime.zoom;
       updateXRControllerInputs(_time * 0.001, frame);
+      if (xrRuntime.videoLayer && oldZoom !== xrRuntime.zoom) {
+        xrRuntime.videoLayer.width = xrRuntime.mediaWidth * xrRuntime.zoom;
+        xrRuntime.videoLayer.height = xrRuntime.mediaHeight * xrRuntime.zoom;
+      }
+      let hoverMask = 0;
+      const pointers = [];
+      for (const input of session.inputSources) {
+        const pointer = xrPointerAt(frame, input);
+        if (!pointer) continue;
+        if (xrRuntime.scrub?.input === input && pointer.fraction != null) xrRuntime.scrub.fraction = pointer.fraction;
+        if (pointer.control >= 0) hoverMask |= 1 << pointer.control;
+        if (input.targetRayMode === 'tracked-pointer') pointers.push(pointer);
+      }
+      if (hoverMask !== xrRuntime.hoverMask) {
+        xrRuntime.hoverMask = hoverMask;
+        syncNavigation();
+      }
+
+      if (xrRuntime.sourceType === 'video' && (_time >= xrRuntime.nextToolbarRefresh || xrRuntime.scrub)) {
+        xrRuntime.nextToolbarRefresh = _time + 250;
+        updateXRToolbar();
+      }
 
       const gl = xrRuntime.gl;
-      const baseLayer = session.renderState.baseLayer;
-      gl.bindFramebuffer(gl.FRAMEBUFFER, baseLayer.framebuffer);
-      gl.clearColor(0.02, 0.03, 0.06, 1.0);
-      gl.clear(gl.COLOR_BUFFER_BIT);
+      const baseLayer = xrRuntime.glLayer;
+      gl.clearColor(0, 0, 0, 0);
+      if (!xrRuntime.projectionBinding) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, baseLayer.framebuffer);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+      }
       gl.disable(gl.DEPTH_TEST);
       gl.disable(gl.CULL_FACE);
 
-      if (xrRuntime.sourceType === 'video' && xrRuntime.mediaElement && xrRuntime.mediaElement.readyState >= 2) {
-        uploadMediaTexture(gl, xrRuntime.texture, xrRuntime.mediaElement);
-        updateVideoTimeLabel(xrRuntime.mediaElement);
+      if (xrRuntime.sourceType === 'video' && !xrRuntime.videoLayer) {
+        uploadDecodedVideo(gl, xrRuntime.mediaElement, _time);
       }
 
-      if (xrRuntime.sourceType === 'video' && xrRuntime.overlayNeedsUpload && xrRuntime.overlayCanvas && xrRuntime.overlayTexture) {
+      if (xrRuntime.overlayNeedsUpload && xrRuntime.overlayCanvas && xrRuntime.overlayTexture) {
         uploadMediaTexture(gl, xrRuntime.overlayTexture, xrRuntime.overlayCanvas);
         xrRuntime.overlayNeedsUpload = false;
       }
 
+      const model = mat4Multiply(mat4Translation(0, 0, -xrRuntime.planeDistance), mat4Scale(xrRuntime.zoom, xrRuntime.zoom, 1));
+      const toolbarModel = mat4Translation(0, toolbarCenterY(), -xrRuntime.planeDistance);
+      // The live stream is at most 720p per eye. Rendering a full headset buffer for
+      // both eyes can cost several times as many pixels as the decoded frame.
+      const liveVideo = xrRuntime.sourceType === 'video' && xrRuntime.mediaElement?.dataset.live === 'true';
       for (const view of pose.views) {
-        const viewport = baseLayer.getViewport(view);
+        view.requestViewportScale?.(Math.min(view.recommendedViewportScale || 1, liveVideo && xrRuntime.projectionBinding ? .75 : 1));
+        let viewport;
+        if (xrRuntime.projectionBinding) {
+          const eyeImage = xrRuntime.projectionBinding.getViewSubImage(baseLayer, view);
+          viewport = eyeImage.viewport;
+          gl.bindFramebuffer(gl.FRAMEBUFFER, xrRuntime.projectionFramebuffer);
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, eyeImage.colorTexture, 0);
+          // Eye views may share a texture. Clearing the second viewport must preserve the first eye.
+          gl.enable(gl.SCISSOR_TEST);
+          gl.scissor(viewport.x, viewport.y, viewport.width, viewport.height);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          gl.disable(gl.SCISSOR_TEST);
+        } else {
+          viewport = baseLayer.getViewport(view);
+        }
         if (!viewport) {
           continue;
         }
@@ -2883,15 +3190,11 @@ final class GalleryWebServer: ObservableObject {
         const eye = view.eye === 'right' ? 'right' : 'left';
         const viewMatrix = view.transform.inverse.matrix;
         const projectionMatrix = view.projectionMatrix;
-        const dynamicModelMatrix = mat4Multiply(
-          mat4Translation(0, 0, -xrRuntime.planeDistance),
-          mat4Scale(xrRuntime.zoom, xrRuntime.zoom, 1)
-        );
-        const modelViewMatrix = mat4Multiply(viewMatrix, dynamicModelMatrix);
-        const mvpMatrix = mat4Multiply(projectionMatrix, modelViewMatrix);
+        const viewProjection = mat4Multiply(projectionMatrix, viewMatrix);
+        const mvpMatrix = mat4Multiply(viewProjection, model);
 
         gl.viewport(viewport.x, viewport.y, viewport.width, viewport.height);
-        drawTexturedPlane(
+        if (xrRuntime.mediaElement && !xrRuntime.videoLayer) drawTexturedPlane(
           gl,
           eye,
           mvpMatrix,
@@ -2901,135 +3204,231 @@ final class GalleryWebServer: ObservableObject {
           xrRuntime.vertexCount
         );
 
-        if (xrRuntime.sourceType === 'video' && xrRuntime.overlayTexture) {
+        if (xrRuntime.overlayTexture) {
           drawTexturedPlane(
             gl,
             eye,
-            mvpMatrix,
+            mat4Multiply(viewProjection, toolbarModel),
             xrRuntime.overlayPositionBuffer,
             xrRuntime.overlayTexCoordBuffer,
             xrRuntime.overlayTexture,
             xrRuntime.overlayVertexCount
           );
         }
+        drawXRPointers(gl, viewProjection, pointers);
       }
     }
 
+    function sizeXRMedia(gl, element, type) {
+      const aspect = mediaEyeAspect({ type, element });
+      const height = Math.min(2.0, 3.6 / aspect);
+      const width = height * aspect;
+      gl.bindBuffer(gl.ARRAY_BUFFER, xrRuntime.positionBuffer);
+      gl.bufferData(gl.ARRAY_BUFFER, quadPositions(width / 2, height / 2), gl.DYNAMIC_DRAW);
+      xrRuntime.mediaWidth = width;
+      xrRuntime.mediaHeight = height;
+      if (xrRuntime.videoLayer) {
+        xrRuntime.videoLayer.width = width * xrRuntime.zoom;
+        xrRuntime.videoLayer.height = height * xrRuntime.zoom;
+      }
+    }
+
+    function presentXRMedia(element, type) {
+      const gl = xrRuntime.gl;
+      if (!gl) return;
+      const liveVideo = type === 'video' && element.dataset.live === 'true';
+      if (!xrRuntime.projectionBinding && xrRuntime.baseScale !== (liveVideo ? .75 : 1)) {
+        Object.assign(xrRuntime, createXRDisplay(xrRuntime.session, gl, false, liveVideo));
+      }
+      sizeXRMedia(gl, element, type);
+      let textureSource = element;
+      if (type === 'image') {
+        const scale = Math.min(1, Math.min(4096, gl.getParameter(gl.MAX_TEXTURE_SIZE)) /
+          Math.max(element.naturalWidth, element.naturalHeight));
+        if (scale < 1) {
+          textureSource = document.createElement('canvas');
+          textureSource.width = Math.max(2, 2 * Math.round(element.naturalWidth * scale / 2));
+          textureSource.height = Math.max(1, Math.round(element.naturalHeight * scale));
+          textureSource.getContext('2d').drawImage(element, 0, 0, textureSource.width, textureSource.height);
+        }
+      }
+      if (type === 'video') {
+        if (!attachXRVideoLayer(element, xrRuntime.mediaWidth, xrRuntime.mediaHeight)) {
+          trackDecodedFrames(element);
+          uploadDecodedVideo(gl, element, performance.now());
+        }
+      } else uploadMediaTexture(gl, xrRuntime.texture, textureSource);
+      xrRuntime.mediaElement = element;
+      xrRuntime.sourceType = type;
+      syncNavigation();
+    }
+
+    function xrPointerAt(frame, input) {
+      if (!input.targetRaySpace) return null;
+      const ray = frame.getPose(input.targetRaySpace, xrRuntime.refSpace);
+      if (!ray) return null;
+      const m = ray.transform.matrix;
+      const distance = m[10] > .001 ? (m[14] + xrRuntime.planeDistance) / m[10] : -1;
+      const pointer = { matrix: m, length: distance > 0 ? Math.min(distance, 8) : 3, control: -1 };
+      if (distance <= 0 || distance > 8) return pointer;
+      const x = m[12] - distance * m[8];
+      const y = m[13] - distance * m[9];
+      const video = xrRuntime.sourceType === 'video' && xrRuntime.mediaElement;
+      const px = (x / panel.width + .5) * panel.pixels;
+      const py = (.5 - (y - toolbarCenterY()) / panelHeight) * panel.rows;
+      const inside = rect => px >= rect.x && px <= rect.x + rect.w && py >= rect.y && py <= rect.y + rect.h;
+      if (video && (inside(seekArea) || xrRuntime.scrub?.input === input)) {
+        const {duration} = playbackTimeline(video);
+        if (Number.isFinite(duration) && duration > 0) {
+          pointer.control = seekControl;
+          pointer.fraction = clamp((px - railStart) / (railEnd - railStart), 0, 1);
+        }
+      } else {
+        const button = (video ? videoButtons : photoButtons).find(inside);
+        if (button && !(button.id === 0 && previousButton.disabled || button.id === 2 && nextButton.disabled)) {
+          pointer.control = button.id;
+        } else if (video && Math.abs(x) <= (xrRuntime.videoLayer?.width ?? xrRuntime.mediaWidth * xrRuntime.zoom) / 2 &&
+                   Math.abs(y) <= (xrRuntime.videoLayer?.height ?? xrRuntime.mediaHeight * xrRuntime.zoom) / 2) {
+          pointer.control = videoSurface;
+        }
+      }
+      return pointer;
+    }
+
+    function beginXRSeek(event) {
+      const hit = xrPointerAt(event.frame, event.inputSource);
+      if (!xrRuntime.scrub && hit?.control === seekControl) xrRuntime.scrub = {input: event.inputSource, fraction: hit.fraction};
+    }
+
+    function endXRSeek(event) {
+      if (xrRuntime.scrub?.input === event.inputSource) {
+        xrRuntime.scrub = null;
+        updateXRToolbar();
+      }
+    }
+
+    function selectXRControl(event) {
+      const hit = xrPointerAt(event.frame, event.inputSource);
+      const scrub = xrRuntime.scrub;
+      if (scrub && scrub.input !== event.inputSource) return;
+      if (scrub || hit?.control === seekControl) {
+        const video = xrRuntime.mediaElement;
+        const {duration} = playbackTimeline(video);
+        const target = (hit?.fraction ?? scrub.fraction) * duration;
+        xrRuntime.scrub = null;
+        if (Number.isFinite(target)) {
+          if (livePlayback?.video === video) livePlayback.seek(target);
+          else video.currentTime = target;
+          updateVideoTimeLabel(video);
+        }
+      } else if (hit?.control === playControl || hit?.control === videoSurface) toggleVideoPlaybackFromController();
+      else if (hit?.control === 1) event.frame.session.end();
+      else if (hit?.control === 0 || hit?.control === 2) navigateItem(hit.control - 1);
+    }
+
+    function createXRDisplay(session, gl, requestedLayers, liveVideo = false) {
+      const features = session.enabledFeatures;
+      if (requestedLayers && (!features || Array.from(features).includes('layers'))) {
+        try {
+          const binding = new XRWebGLBinding(session, gl);
+          const layer = binding.createProjectionLayer({textureType: 'texture', colorFormat: gl.RGBA, depthFormat: 0});
+          layer.blendTextureSourceAlpha = true;
+          const framebuffer = gl.createFramebuffer();
+          if (!framebuffer) throw new Error('The headset could not allocate a display surface.');
+          session.updateRenderState({layers: [layer]});
+          return {glLayer: layer, projectionBinding: binding, projectionFramebuffer: framebuffer};
+        } catch (error) {
+          // Older browsers omit enabledFeatures even when they decline an optional feature.
+          if (features || error.name !== 'NotSupportedError') throw error;
+        }
+      }
+      const baseScale = liveVideo ? .75 : 1;
+      const layer = new XRWebGLLayer(session, gl, {alpha: true, depth: false, stencil: false, antialias: false, framebufferScaleFactor: baseScale});
+      session.updateRenderState({baseLayer: layer});
+      return {glLayer: layer, projectionBinding: null, projectionFramebuffer: null, baseScale};
+    }
+
+    let startingXR = false;
     async function startXRPlayback() {
-      if (!ensureActiveItemForXR()) {
+      if (!state.activeItem || xrRuntime.session || startingXR) return;
+      if (!window.isSecureContext || !navigator.xr) {
+        showDialog('Open the HTTPS sharing link in a headset browser that supports passthrough, such as Meta Quest Browser on Quest 3. You can use Side by side on this browser.', 'Headset 3D');
         return;
       }
-
-      if (xrRuntime.session) {
-        showDialog('XR session is already active.', 'XR Running');
-        return;
-      }
-
-      const xrContext = await detectXRContext();
-      if (!xrContext.hasXR || !xrContext.hasSessionSupportCheck) {
-        showDialog('Entering VR requires a VR headset browser. Open this page in your headset browser and try again.', 'XR Unsupported');
-        return;
-      }
-
-      if (!xrContext.secureContext) {
-        showDialog('WebXR requires HTTPS secure context. Accept the certificate warning, then reload.', 'XR Unsupported');
-        return;
-      }
-
-      if (!xrContext.immersiveSupported) {
-        showDialog('Entering VR requires a VR headset browser. Open this page in your headset browser and try again.', 'XR Unsupported');
-        return;
-      }
-
-      let sessionBundle;
+      const item = state.activeItem;
+      let session;
+      let gl;
+      let stage = 'session';
+      startingXR = true;
       try {
-        sessionBundle = await requestXRSession(xrContext);
-      } catch (error) {
-        showDialog(error?.message || 'Unable to start XR session.', 'XR Error');
-        return;
-      }
-
-      const { session, mode } = sessionBundle;
-      const canvas = document.createElement('canvas');
-      const gl = canvas.getContext('webgl', { xrCompatible: true, alpha: false, antialias: true });
-
-      if (!gl) {
-        session.end();
-        showDialog('WebGL context creation failed for XR session.', 'XR Error');
-        return;
-      }
-
-      try {
-        if (gl.makeXRCompatible) {
-          await gl.makeXRCompatible();
-        }
-
-        const source = await prepareXRMediaSource(state.activeItem);
-        const renderer = setupXRRenderer(gl, mediaEyeAspect(source));
-        uploadMediaTexture(gl, renderer.texture, source.element);
-        if (source.type === 'video') {
-          updateVideoTimeLabel(source.element);
-        } else {
-          hideVideoTimeLabel();
-        }
-
-        session.updateRenderState({ baseLayer: new XRWebGLLayer(session, gl) });
+        // Ask from the button gesture. A preflight probe can be stale after headset wake.
+        // Navigation can reach a video even when the session opens on a photo.
+        const projection = window.XRWebGLBinding?.prototype;
+        const requestLayers = !item.live && typeof window.XRMediaBinding === 'function' &&
+          typeof projection?.createProjectionLayer === 'function' && typeof projection?.getViewSubImage === 'function';
+        const init = requestLayers ? {optionalFeatures: ['layers']} : {};
+        session = await navigator.xr.requestSession('immersive-ar', init);
+        let ended = false;
+        session.addEventListener('end', () => {
+          ended = true;
+          if (xrRuntime.session === session) stopXRPlayback();
+        }, { once: true });
+        if (session.environmentBlendMode === 'opaque') throw new Error('The headset opened an opaque display. Enable passthrough and retry.');
+        stage = 'display';
+        const canvas = document.createElement('canvas');
+        const attributes = {xrCompatible: true, alpha: true, premultipliedAlpha: true, antialias: false, depth: false, stencil: false};
+        gl = canvas.getContext('webgl2', attributes) || canvas.getContext('webgl', attributes);
+        if (!gl) throw new Error('A headset graphics context could not be created.');
+        if (!gl.getContextAttributes()?.xrCompatible) await gl.makeXRCompatible?.();
         const refSpace = await session.requestReferenceSpace('local');
-
-        xrRuntime.session = session;
-        xrRuntime.mode = mode;
-        xrRuntime.refSpace = refSpace;
-        xrRuntime.canvas = canvas;
-        xrRuntime.gl = gl;
-        xrRuntime.program = renderer.program;
-        xrRuntime.positionBuffer = renderer.positionBuffer;
-        xrRuntime.texCoordBuffer = renderer.texCoordBuffer;
-        xrRuntime.overlayPositionBuffer = renderer.overlayPositionBuffer;
-        xrRuntime.overlayTexCoordBuffer = renderer.overlayTexCoordBuffer;
-        xrRuntime.positionLocation = renderer.positionLocation;
-        xrRuntime.texCoordLocation = renderer.texCoordLocation;
-        xrRuntime.textureLocation = renderer.textureLocation;
-        xrRuntime.eyeLocation = renderer.eyeLocation;
-        xrRuntime.mvpLocation = renderer.mvpLocation;
-        xrRuntime.vertexCount = renderer.vertexCount;
-        xrRuntime.texture = renderer.texture;
-        xrRuntime.overlayVertexCount = renderer.overlayVertexCount;
-        xrRuntime.overlayTexture = renderer.overlayTexture;
-        xrRuntime.overlayCanvas = renderer.overlayCanvas;
-        xrRuntime.overlayContext = renderer.overlayContext;
-        xrRuntime.overlayNeedsUpload = renderer.overlayNeedsUpload;
-        xrRuntime.overlayLastText = '';
-        xrRuntime.mediaElement = source.element;
-        xrRuntime.sourceType = source.type;
-        xrRuntime.modelMatrix = renderer.modelMatrix;
-        xrRuntime.planeDistance = renderer.planeDistance;
-        xrRuntime.zoom = 1.0;
-        xrRuntime.rightStickSeekLatch = 0;
-        xrRuntime.rightStickButtonPressed = false;
-        xrRuntime.lastXRFrameTimeSec = 0;
-
-        if (source.type === 'video') {
-          updateVideoTimeLabel(source.element);
+        if (ended || state.activeItem !== item || !previewReady) {
+          if (!ended) await session.end();
+          gl.getExtension('WEBGL_lose_context')?.loseContext();
+          return;
         }
-
-        session.addEventListener('end', stopXRPlayback);
+        const display = createXRDisplay(session, gl, requestLayers, item.live);
+        Object.assign(xrRuntime, setupXRRenderer(gl), display, { session, canvas, gl, refSpace, zoom: 1, leftLatch: 0 });
+        session.addEventListener('selectstart', beginXRSeek);
+        session.addEventListener('select', selectXRControl);
+        session.addEventListener('selectend', endXRSeek);
+        session.addEventListener('inputsourceschange', event => {
+          if (xrRuntime.scrub && event.removed.includes(xrRuntime.scrub.input)) {
+            xrRuntime.scrub = null;
+            updateXRToolbar();
+          }
+        });
+        presentXRMedia(viewerBody.querySelector('img,video'), item.type);
+        vrButton.setAttribute('aria-pressed', 'true');
+        sbsButton.setAttribute('aria-pressed', 'false');
         session.requestAnimationFrame(onXRFrame);
       } catch (error) {
-        try { session.end(); } catch (_) {}
-        stopXRPlayback();
-        showDialog(error?.message || 'Failed to initialize XR playback.', 'XR Error');
-      }
+        if (session) await session.end().catch(() => {});
+        gl?.getExtension('WEBGL_lose_context')?.loseContext();
+        if (state.activeItem === item) {
+          let message;
+          if (error.name === 'SecurityError') {
+            message = 'The browser blocked headset access for this address. Open the trusted HTTPS public link from Web Share and enter your PIN.';
+          } else if (error.name === 'NotAllowedError') {
+            message = 'Allow spatial tracking for this site in your headset browser, then select Headset 3D again.';
+          } else if (stage === 'session' && error.name === 'NotSupportedError') {
+            message = 'This browser did not offer a passthrough session. Open the link directly in your headset browser and check that mixed reality is enabled.';
+          } else {
+            message = (stage === 'display' ? 'The headset could not display this item. ' : 'The headset could not start room view. ') +
+              (error.message || error.name || 'Retry Headset 3D.');
+          }
+          showDialog(message, 'Headset 3D');
+        }
+      } finally { startingXR = false; }
     }
 
     function stopXRPlayback() {
-      if (xrRuntime.mediaElement && xrRuntime.sourceType === 'video') {
-        try {
-          xrRuntime.mediaElement.pause();
-        } catch (_) {}
-      }
-
+      releaseXRMedia();
+      xrRuntime.projectionBinding = xrRuntime.projectionFramebuffer = null;
+      xrRuntime.glLayer = xrRuntime.pointerRenderer = null;
+      xrRuntime.gl?.getExtension('WEBGL_lose_context')?.loseContext();
+      sbsButton.setAttribute('aria-pressed', 'true');
+      vrButton.setAttribute('aria-pressed', 'false');
       xrRuntime.session = null;
-      xrRuntime.mode = null;
       xrRuntime.refSpace = null;
       xrRuntime.canvas = null;
       xrRuntime.gl = null;
@@ -3051,9 +3450,9 @@ final class GalleryWebServer: ObservableObject {
       xrRuntime.overlayContext = null;
       xrRuntime.overlayNeedsUpload = false;
       xrRuntime.overlayLastText = '';
+      xrRuntime.hoverMask = xrRuntime.nextToolbarRefresh = 0;
       xrRuntime.mediaElement = null;
       xrRuntime.sourceType = null;
-      xrRuntime.modelMatrix = null;
       xrRuntime.planeDistance = 3.0;
       xrRuntime.zoom = 1.0;
       xrRuntime.rightStickSeekLatch = 0;
@@ -3077,11 +3476,14 @@ final class GalleryWebServer: ObservableObject {
       activeListRequest?.abort();
       activeListRequest = null;
       state.offset = 0;
+      state.items = [];
+      state.index = -1;
       coverObserver.disconnect();
       coverQueue.clear();
       grid.replaceChildren();
       state.hasMore = false;
-      render();
+      loadMoreButton.style.display = 'none';
+      emptyState.style.display = 'none';
       await loadItems();
     }
 
@@ -3092,10 +3494,16 @@ final class GalleryWebServer: ObservableObject {
       loadMoreButton.disabled = true;
       try {
         setError('');
-        const response = await fetch(`/api/items?offset=${state.offset}&limit=${state.limit}`, { cache: 'no-store', signal: request.signal });
+        const response = await fetch(`/api/items?source=${source}&kind=${state.kind}&offset=${state.offset}&limit=${state.limit}`, { cache: 'no-store', signal: request.signal });
         if (request.signal.aborted) return;
         if (response.redirected && new URL(response.url).pathname === '/') {
           window.location.replace('/');
+          return;
+        }
+        if (response.status === 403 && source === 'photos') {
+          state.photoAccessVersion = response.headers.get('X-Photo-Access-Version');
+          emptyState.textContent = 'Allow Photos access for StereoShift on the sharing iPhone, then select Refresh.';
+          emptyState.style.display = 'block';
           return;
         }
         if (!response.ok) {
@@ -3104,20 +3512,20 @@ final class GalleryWebServer: ObservableObject {
 
         const payload = await response.json();
         if (request.signal.aborted) return;
+        state.photoAccessVersion = payload.photoAccessVersion;
         state.livePath = payload.liveVideoPath;
         state.liveOnly = payload.liveOnly;
         liveButton.hidden = !state.livePath;
-        document.querySelector('h1.title').textContent = payload.photos ? 'iPhone Photos' : state.liveOnly ? 'StereoShift Live 3D' : 'StereoShift In-App Gallery';
-        document.querySelector('.subtitle').textContent = state.liveOnly
-          ? 'Watch the selected video as your iPhone converts it to 3D.' : payload.photos
-          ? 'Open a photo or video to view it in 3D. Keep StereoShift open on the iPhone.' : 'Browse your local converted photos and videos.';
         emptyState.textContent = payload.photos ? 'There are no photos or videos in this share.' : 'No items in In-App Gallery yet.';
         const incoming = Array.isArray(payload.items) ? payload.items : [];
 
         state.offset += incoming.length;
         state.hasMore = Boolean(payload.hasMore);
 
+        state.items.push(...incoming);
+        if (state.kind) emptyState.textContent = state.kind === 'image' ? 'No photos in this selection.' : 'No videos in this selection.';
         render(incoming);
+        syncNavigation();
       } catch (error) {
         if (!request.signal.aborted) setError(error?.message || 'Unable to load gallery.');
       } finally {
@@ -3179,7 +3587,7 @@ final class GalleryWebServer: ObservableObject {
         card.className = 'card';
         card.addEventListener('click', () => openViewer(item));
 
-        const mediaType = item.locked ? 'Video · Upgrade required' : item.type === 'video' ? 'Video' : 'Photo';
+        const mediaType = item.type === 'video' ? 'Video' : 'Photo';
 
         card.innerHTML = `
           <div class="thumb">
@@ -3202,87 +3610,411 @@ final class GalleryWebServer: ObservableObject {
       loadMoreButton.style.display = state.hasMore ? 'inline-flex' : 'none';
     }
 
-    function openViewer(item) {
-      if (item.locked) {
-        showDialog('Upgrade on the iPhone to watch this video in live 3D.', 'Live 3D');
-        return;
-      }
-      if (xrRuntime.session) {
+    let livePlayback = null;
+    const directControls = document.getElementById('directControls');
+    const directSeek = document.getElementById('directSeek');
+    const directPlay = document.getElementById('directPlay');
+    directSeek.addEventListener('change', () => livePlayback?.seek(Number(directSeek.value)));
+    directPlay.addEventListener('click', () => {
+      const video = previewVideoElement;
+      if (!video) return;
+      if (video.ended) { livePlayback?.seek(0, true); return; }
+      if (video.paused) video.play().catch(() => {});
+      else video.pause();
+    });
+
+    // Fetch chunks are transport packets, not video fragments. Read ahead while MSE
+    // is busy so a delayed updateend costs one append per batch instead of one per packet.
+    async function* liveVideoBatches(body, signal) {
+      const reader = body.getReader();
+      let chunks = [], size = 0, finished = false, failure;
+      let dataReady, spaceReady;
+      const fill = (async () => {
         try {
-          xrRuntime.session.end();
-        } catch (_) {
-          stopXRPlayback();
+          while (!finished) {
+            const {value, done} = await reader.read();
+            if (done || finished) break;
+            if (!value.byteLength) continue;
+            chunks.push(value);
+            size += value.byteLength;
+            dataReady?.();
+            if (size >= 512 * 1024) await new Promise(resolve => { spaceReady = resolve; });
+          }
+        } catch (error) { failure = error; }
+        finally { finished = true; dataReady?.(); }
+      })();
+      try {
+        while (true) {
+          signal.throwIfAborted();
+          if (failure) throw failure;
+          if (!chunks.length) {
+            if (finished) return;
+            await new Promise(resolve => { dataReady = resolve; });
+            dataReady = null;
+            continue;
+          }
+          let batch = chunks[0];
+          if (chunks.length > 1) {
+            batch = new Uint8Array(size);
+            let offset = 0;
+            for (const chunk of chunks) {
+              batch.set(chunk, offset);
+              offset += chunk.byteLength;
+            }
+          }
+          chunks = [];
+          size = 0;
+          spaceReady?.();
+          spaceReady = null;
+          yield batch;
         }
+      } finally {
+        finished = true;
+        spaceReady?.();
+        try { await reader.cancel(); } catch (_) { /* An aborted fetch is already closed. */ }
+        await fill;
+        reader.releaseLock();
+      }
+    }
+
+    function startLiveStream(video, item, onError) {
+      const Source = window.MediaSource || window.ManagedMediaSource;
+      const media = Source ? new Source() : null;
+      const objectURL = media ? URL.createObjectURL(media) : null;
+      let duration = item.duration || 0;
+      let direct = false;
+      let base = 0;
+      let closed = false;
+      let buffer = null;
+      let reading = false;
+      let controller = null;
+      let pending = 0;
+      let seekTimer;
+      let retries = 0;
+      let lastRetryPosition = -Infinity;
+
+      function streamURL(start) {
+        const url = new URL(item.mediaPath, location.href);
+        url.searchParams.set('start', String(start));
+        return url.href;
       }
 
+      function useDirectStream(start = 0, play = !video.paused) {
+        direct = true;
+        video.controls = false;
+        video.autoplay = play;
+        directControls.hidden = false;
+        base = start;
+        video.src = streamURL(start);
+        if (play) video.play().catch(() => {});
+      }
+
+      function contains(time) {
+        for (let i = 0; i < video.buffered.length; i++) {
+          if (time >= video.buffered.start(i) && time < video.buffered.end(i)) return true;
+        }
+        return false;
+      }
+
+      function updateBuffer(operation) {
+        return new Promise((resolve, reject) => {
+          buffer.onupdateend = resolve;
+          buffer.onerror = () => reject(new Error('Invalid video fragment.'));
+          operation();
+        }).finally(() => { buffer.onupdateend = buffer.onerror = null; });
+      }
+
+      async function read(start, signal) {
+        const response = await fetch(streamURL(start), { signal, cache: 'no-store' });
+        if (response.redirected) { location.replace('/'); return; }
+        if (!response.ok || !response.body) {
+          const message = response.status === 409 ? 'Another viewer is playing a live video.' :
+            response.status === 403 || response.status === 404 ? 'This video is no longer in the shared selection.' :
+            'The iPhone could not start this video.';
+          throw Object.assign(new Error(message), {retryable: [408,429,500,502,503,504].includes(response.status)});
+        }
+        duration = Number(response.headers.get('X-Video-Duration')) || duration;
+        const mime = response.headers.get('Content-Type');
+        if (!mime || !Source.isTypeSupported(mime)) {
+          controller.abort();
+          useDirectStream(start, video.autoplay || !video.paused);
+          return;
+        }
+        if (!buffer) {
+          buffer = media.addSourceBuffer(mime);
+          media.duration = duration;
+        } else {
+          // Finish any previous append before resetting the MP4 parser for a new init segment.
+          if (buffer.buffered.length) await updateBuffer(() => buffer.remove(0, Infinity));
+          signal.throwIfAborted();
+          if (media.readyState === 'open') buffer.abort();
+          media.duration = duration;
+        }
+        buffer.timestampOffset = start;
+        for await (const value of liveVideoBatches(response.body, signal)) {
+          if (closed) break;
+          signal.throwIfAborted();
+          const ranges = buffer.buffered;
+          if (ranges.length && video.currentTime - ranges.start(0) > 20) {
+            await updateBuffer(() => buffer.remove(0, video.currentTime - 10));
+          }
+          signal.throwIfAborted();
+          await updateBuffer(() => buffer.appendBuffer(value));
+          while (!signal.aborted && buffer.buffered.length &&
+                 buffer.buffered.end(buffer.buffered.length - 1) - video.currentTime > 15) {
+            await new Promise(resolve => setTimeout(resolve, 200));
+          }
+        }
+        if (!closed && !signal.aborted && media.readyState === 'open') media.endOfStream();
+      }
+
+      async function pump() {
+        if (reading || closed || direct) return;
+        reading = true;
+        try {
+          while (pending !== null && !closed) {
+            const start = pending;
+            pending = null;
+            controller = new AbortController();
+            try { await read(start, controller.signal); }
+            catch (error) {
+              if (closed || controller.signal.aborted) continue;
+              if (Math.abs(video.currentTime - lastRetryPosition) > 3) retries = 0;
+              if ((error.retryable ?? (error instanceof TypeError)) && retries < 2) {
+                lastRetryPosition = video.currentTime;
+                await new Promise(resolve => setTimeout(resolve, 600 * ++retries));
+                if (!closed && !controller.signal.aborted && pending === null) {
+                  pending = Math.max(0, video.currentTime - .5);
+                }
+              } else onError(error);
+            }
+          }
+        } finally { reading = false; }
+      }
+
+      function onSeeking() {
+        clearTimeout(seekTimer);
+        if (direct || closed || contains(video.currentTime)) return;
+        seekTimer = setTimeout(() => {
+          if (closed || contains(video.currentTime)) return;
+          // Include a little preroll for the first frame and AAC priming at the seek point.
+          pending = Math.max(0, video.currentTime - 1);
+          controller?.abort();
+          pump();
+        }, 120);
+      }
+      video.addEventListener('seeking', onSeeking);
+      video.disableRemotePlayback = true;
+      if (media) {
+        media.addEventListener('sourceopen', pump, { once: true });
+        video.src = objectURL;
+      } else {
+        useDirectStream(0, video.autoplay);
+        if (!duration) {
+          fetch(item.mediaPath, { method: 'HEAD', cache: 'no-store' }).then(response => {
+            if (!closed) {
+              duration = Number(response.headers.get('X-Video-Duration')) || 0;
+              updateVideoTimeLabel(video);
+            }
+          }).catch(() => {});
+        }
+      }
+      return {
+        video,
+        get duration() { return duration; },
+        get position() { return (direct ? base : 0) + (video.currentTime || 0); },
+        seek(seconds, play = !video.paused) {
+          const target = clamp(seconds, 0, Math.max(0, duration - 0.05));
+          if (direct && !contains(target - base)) useDirectStream(target, play);
+          else {
+            video.currentTime = target - (direct ? base : 0);
+            if (play && video.paused) video.play().catch(() => {});
+          }
+        },
+        dispose() {
+          closed = true;
+          pending = null;
+          clearTimeout(seekTimer);
+          controller?.abort();
+          video.removeEventListener('seeking', onSeeking);
+          if (objectURL) URL.revokeObjectURL(objectURL);
+          directControls.hidden = true;
+        }
+      };
+    }
+
+    const inputLayout = document.getElementById('inputLayout');
+    inputLayout?.addEventListener('change', () => {
+      if (state.activeItem) openViewer(state.activeItem, inputLayout.value);
+    });
+
+    function openViewer(item, layout = item.layout || 'auto') {
       releasePreview();
+      xrRuntime.mediaElement = null;
+      xrRuntime.sourceType = null;
+      previewReady = false;
+      const path = item.mediaPath.split('?')[0];
+      state.index = state.items.findIndex(entry => entry.mediaPath === path);
+      if (inputLayout) {
+        inputLayout.closest('label').hidden = Boolean(item.spatial);
+        inputLayout.value = layout;
+        const media = new URL(item.mediaPath, location.href);
+        media.searchParams.set('layout', layout);
+        item = { ...item, layout, mediaPath: media.pathname + media.search };
+      }
       state.activeItem = item;
-      vrButton.disabled = Boolean(item.live);
+      hideVideoTimeLabel();
+      syncNavigation();
+      vrButton.disabled = true;
       viewerTitle.textContent = item.id || '';
       viewerBody.innerHTML = '';
       previewVideoElement = null;
-      hideVideoTimeLabel();
 
       if (item.type === 'video') {
         const video = document.createElement('video');
-        video.src = item.mediaPath;
-        video.controls = !item.live;
-        video.autoplay = Boolean(item.live);
+        if (!item.live) video.src = item.mediaPath;
+        video.controls = true;
+        video.autoplay = Boolean(item.live || xrRuntime.session);
         video.loop = !item.live;
+        video.preload = 'auto';
         if (item.live) {
           video.dataset.live = 'true';
           viewerTitle.textContent = 'Preparing live 3D…';
-          video.addEventListener('loadeddata', () => {
-            if (previewVideoElement !== video) return;
-            viewerTitle.textContent = item.id;
-            vrButton.disabled = false;
-          }, { once: true });
-          video.addEventListener('error', () => {
+          const showStreamError = error => {
             if (previewVideoElement !== video) return;
             vrButton.disabled = true;
-            xrRuntime.session?.end().catch(() => {});
-            showDialog('The live stream could not continue. Keep StereoShift open, close any other viewer, and open the video again.', 'Live 3D');
-          });
+            if (xrRuntime.session) {
+              releaseXRMedia();
+              updateXRToolbar('Video unavailable');
+            } else {
+              showDialog(error instanceof Error && error.retryable === false ? error.message :
+                'The video stream was interrupted. Keep StereoShift open and retry this video.', 'Live 3D');
+            }
+          };
+          video.addEventListener('error', showStreamError, { once: true });
+          livePlayback = startLiveStream(video, item, showStreamError);
         }
         video.playsInline = true;
+        video.addEventListener('resize', () => {
+          if (xrRuntime.mediaElement === video) sizeXRMedia(xrRuntime.gl, video, 'video');
+        });
         video.addEventListener('loadedmetadata', () => updateVideoTimeLabel(video));
         video.addEventListener('durationchange', () => updateVideoTimeLabel(video));
         video.addEventListener('timeupdate', () => updateVideoTimeLabel(video));
         video.addEventListener('seeked', () => updateVideoTimeLabel(video));
+        video.addEventListener('loadeddata', () => ready(video), { once: true });
         previewVideoElement = video;
         updateVideoTimeLabel(video);
         viewerBody.appendChild(video);
-        if (item.live) {
-          const playbackButton = document.createElement('button');
-          playbackButton.className = 'btn-outline';
-          playbackButton.textContent = 'Play';
-          playbackButton.onclick = () => {
-            if (video.ended) { openViewer(item); return; }
-            if (video.paused) video.play().catch(() => {});
-            else video.pause();
-          };
-          video.onplay = () => { playbackButton.textContent = 'Pause'; };
-          video.onpause = () => { playbackButton.textContent = 'Play'; };
-          video.onended = () => { playbackButton.textContent = 'Watch again'; vrButton.disabled = true; };
-          viewerTitle.after(playbackButton);
-          playbackButton.id = 'livePlayback';
-        }
+        video.addEventListener('play', () => updateVideoTimeLabel(video));
+        video.addEventListener('pause', () => updateVideoTimeLabel(video));
       } else {
         const image = document.createElement('img');
-        image.src = item.mediaPath;
-        image.alt = item.id || 'image';
-        image.addEventListener('error', () => {
-          if (state.activeItem === item) showDialog('The iPhone could not load this photo.', 'Photo unavailable');
-        });
+        image.alt = item.id || 'Photo';
+        image.addEventListener('load', () => ready(image), { once: true });
+        const failed = message => {
+          if (state.activeItem !== item) return;
+          viewerTitle.textContent = 'Photo unavailable';
+          updateXRToolbar('Photo unavailable');
+          const retry = document.createElement('button');
+          retry.className = 'btn-outline';
+          retry.textContent = 'Retry photo';
+          retry.onclick = () => openViewer(item);
+          viewerBody.replaceChildren(retry);
+          if (!xrRuntime.session) showDialog(message, 'Photo unavailable');
+        };
+        image.onerror = () => {
+          image.onerror = null;
+          if (state.activeItem !== item) return;
+          previewRequest = new AbortController();
+          loadPhotoPreview(item, image, previewRequest.signal).catch(error => {
+            if (error.name !== 'AbortError') failed(error.message);
+          });
+        };
         viewerBody.appendChild(image);
+        if (source === 'photos') viewerTitle.textContent = 'Preparing photo…';
+        // Load the authenticated JPEG on the displayed element, just like a gallery photo.
+        const src = new URL(item.mediaPath, location.href);
+        if (source === 'gallery' && src.pathname.startsWith('/media/')) src.searchParams.set('preview', 'screen');
+        image.src = src.href;
+      }
+
+      function ready(element) {
+        if (state.activeItem !== item) return;
+        previewReady = true;
+        vrButton.disabled = false;
+        viewerTitle.textContent = item.id;
+        presentXRMedia(element, item.type);
       }
 
       overlay.classList.add('show');
       overlay.setAttribute('aria-hidden', 'false');
     }
 
+    async function loadPhotoPreview(item, image, signal) {
+      const url = new URL(item.mediaPath, location.href);
+      if (source === 'photos') url.searchParams.set('preview','compact');
+      let failure = 'The iPhone could not prepare this photo.';
+      for (let attempt = 0; attempt < 3; attempt++) {
+        let response;
+        let objectURL;
+        try {
+          response = await fetch(url.href, {cache: 'no-store', signal});
+          if (response.redirected) { location.replace('/'); return; }
+          if (response.ok) {
+            failure = 'The browser could not display the JPEG preview from the iPhone.';
+            const blob = await response.blob();
+            signal.throwIfAborted();
+            const expected = Number(response.headers.get('Content-Length'));
+            if (expected > 0 && !response.headers.has('Content-Encoding') && blob.size !== expected) {
+              throw new Error('Incomplete photo response');
+            }
+            objectURL = URL.createObjectURL(blob);
+            // Validate the entire JPEG before replacing the visible item. A response
+            // can have a successful status even if its body was cut off in transit.
+            const decoded = new Image();
+            decoded.src = objectURL;
+            await decoded.decode();
+            signal.throwIfAborted();
+            previewURL = objectURL;
+            image.src = objectURL;
+            return;
+          } else if (response.status === 422) {
+            const reason = (await response.text()).trim();
+            failure = reason || 'The iPhone could not prepare this photo.';
+          } else if (response.status === 429 || response.status === 503) {
+            failure = 'The iPhone is busy. Retry this photo in a moment.';
+          } else {
+            failure = 'The iPhone returned HTTP ' + response.status + ' for this preview.';
+          }
+        } catch (error) {
+          if (objectURL) URL.revokeObjectURL(objectURL);
+          signal.throwIfAborted();
+        }
+        if (response?.status === 403 || response?.status === 404) throw new Error('This photo is no longer available in the shared selection.');
+        if (response && !response.ok && ![422,429,500,502,503,504].includes(response.status)) break;
+        if (attempt < 2) {
+          // Retry a failed conversion or JPEG decode through the smaller Photos-rendered path.
+          if (response?.status === 422 || response?.ok || attempt === 1) url.searchParams.set('preview','compact');
+          const retryAfter = Number(response?.headers.get('Retry-After'));
+          const delay = response?.status === 422 || response?.ok ? 0 : Math.min(5, retryAfter > 0 ? retryAfter : attempt + 1);
+          await new Promise(resolve => setTimeout(resolve, delay * 1000));
+          signal.throwIfAborted();
+        } else if (!response || response.status >= 500) {
+          throw new Error('The connection to the iPhone was interrupted. Reconnect and retry this photo.');
+        }
+      }
+      throw new Error(failure);
+    }
+
     function releasePreview() {
-      document.getElementById('livePlayback')?.remove();
+      releaseXRMedia();
+      previewRequest?.abort();
+      previewRequest = null;
+      if (previewURL) URL.revokeObjectURL(previewURL);
+      previewURL = null;
+      livePlayback?.dispose();
+      livePlayback = null;
       const video = previewVideoElement;
       previewVideoElement = null;
       if (video) {
@@ -3351,14 +4083,55 @@ final class GalleryWebServer: ObservableObject {
         .replaceAll("'", '&#39;');
     }
 
+    let checkingPhotoAccess = false;
+    async function refreshPhotoAccess() {
+      if (source !== 'photos' || document.hidden || !state.photoAccessVersion || activeListRequest || checkingPhotoAccess) return;
+      checkingPhotoAccess = true;
+      try {
+        const response = await fetch('/api/photos-access', { cache: 'no-store' });
+        if (response.redirected) { location.replace('/'); return; }
+        if (response.ok && (await response.text()) !== state.photoAccessVersion) {
+          const item = state.activeItem;
+          const listedCount = state.items.length;
+          if (item?.mediaPath.startsWith('/photos/media/')) {
+            // Limited Photos access can change when an unrelated asset is edited.
+            // Check the open item itself before interrupting its image or video.
+            let access;
+            try { access = await fetch(item.mediaPath, { method: 'HEAD', cache: 'no-store' }); }
+            catch (_) { /* An item whose authorization changed must be verified again. */ }
+            if (!access?.ok && state.activeItem === item) closeViewer();
+            if (access?.redirected) { location.replace('/'); return; }
+          }
+          await resetAndLoad();
+          while (state.activeItem && state.hasMore && state.items.length < listedCount) {
+            const before = state.items.length;
+            await loadItems();
+            if (state.items.length === before) break;
+          }
+          if (state.activeItem) {
+            state.index = state.items.findIndex(entry => entry.mediaPath === state.activeItem.mediaPath.split('?')[0]);
+            syncNavigation();
+          }
+        }
+      } catch (_) { /* Retry when the phone is reachable again. */ }
+      finally { checkingPhotoAccess = false; }
+    }
+    if (source === 'photos') {
+      setInterval(refreshPhotoAccess, 3000);
+      document.addEventListener('visibilitychange', refreshPhotoAccess);
+    }
     resetAndLoad();
   </script>
 </body>
 </html>
 """
+    }
 }
 
 struct GalleryHTTPRequest {
+    var playbackStart: Double { queryItems["start"].map { Double($0) ?? .nan } ?? 0 }
+
+    let isHTTP11: Bool
     let method: String
     let path: String
     let pathAndQuery: String
@@ -3416,7 +4189,7 @@ struct GalleryHTTPRequest {
             queryItems[item.name] = item.value ?? ""
         }
 
-        return GalleryHTTPRequest(method: method, path: path, pathAndQuery: pathAndQuery, queryItems: queryItems, headers: headers)
+        return GalleryHTTPRequest(isHTTP11: parts.count == 3 && parts[2] == "HTTP/1.1", method: method, path: path, pathAndQuery: pathAndQuery, queryItems: queryItems, headers: headers)
     }
 }
 
@@ -3424,6 +4197,7 @@ private struct GalleryPayload: Encodable {
     let liveVideoPath: String?
     let liveOnly: Bool
     var photos = false
+    var photoAccessVersion: String?
     let items: [GalleryPayloadItem]
     let hasMore: Bool
 }
@@ -3435,11 +4209,8 @@ struct GalleryPayloadItem: Encodable {
     let mediaPath: String
     let thumbnailPath: String
     var live = false
-    var locked = false
-}
-
-enum PhotoWebSourceLabel {
-    case selection, limited, library
+    var spatial = false
+    var duration: Double?
 }
 
 private final class PhotoWebLibraryObserver: NSObject, PHPhotoLibraryChangeObserver {

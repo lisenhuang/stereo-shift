@@ -521,11 +521,11 @@ enum SpatialMediaConverter {
     }
 
     static func previewFrame(from buffers: [CMTaggedBuffer], transform: CGAffineTransform,
-                             focusDotsEnabled: Bool) throws -> CVPixelBuffer {
+                             focusDotsEnabled: Bool, targetSize: CGSize? = nil) throws -> CVPixelBuffer {
         let pair = try stereoPair(from: buffers)
         let size = CGSize(width: CVPixelBufferGetWidth(pair.left), height: CVPixelBufferGetHeight(pair.left))
         let oriented = orientedSize(naturalSize: size, preferredTransform: transform)
-        let target = VideoProcessor.processingSize(for: oriented, maxDimension: spatialMaxDimension)
+        let target = targetSize ?? VideoProcessor.processingSize(for: oriented, maxDimension: spatialMaxDimension)
         let left = try makeUprightAndScaledBuffer(from: pair.left, transform: transform, targetSize: target)
         let right = try makeUprightAndScaledBuffer(from: pair.right, transform: transform, targetSize: target)
         return try StereoFocusDots.addingIfEnabled(to: makeSBSPixelBuffer(left: left, right: right), enabled: focusDotsEnabled)
@@ -587,7 +587,7 @@ enum SpatialMediaConverter {
         }
     }
 
-    private static func makeLayerReaderOutput(track: AVAssetTrack, layerIDs: [Int]) -> AVAssetReaderTrackOutput {
+    static func makeLayerReaderOutput(track: AVAssetTrack, layerIDs: [Int]) -> AVAssetReaderTrackOutput {
         let settings: [String: Any] = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
             AVVideoDecompressionPropertiesKey: [
