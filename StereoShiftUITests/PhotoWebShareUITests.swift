@@ -3,11 +3,20 @@ import XCTest
 
 final class PhotoWebShareUITests: XCTestCase {
     @MainActor
-    func testStartSharingWithoutChoosingASourceOnThePhone() async throws {
+    private func launchWithWebShareAccess() -> XCUIApplication {
+        continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = ["-appLanguage", "english", "-AppleLanguages", "(en)", "-AppleLocale", "en_NZ"]
-        _ = try await webShareStore(app: app, purchase: "lifetime")
         app.launch()
+        app.buttons["Upgrade"].tap()
+        app.buttons["debugUnlockPaidAccess"].tap()
+        app.buttons["Close"].tap()
+        return app
+    }
+
+    @MainActor
+    func testStartSharingWithoutChoosingASourceOnThePhone() {
+        let app = launchWithWebShareAccess()
         app.buttons["Gallery"].tap()
         app.buttons["Start Network Share"].tap()
         let stop = app.buttons["Stop Web Share"]
@@ -32,11 +41,7 @@ final class PhotoWebShareUITests: XCTestCase {
         guard let fingerprint = ProcessInfo.processInfo.environment["STEREOSHIFT_LAN_CERT_SHA256"] else {
             throw XCTSkip("Requires an isolated simulator with a seeded Photos library and the gallery certificate fingerprint")
         }
-        continueAfterFailure = false
-        let app = XCUIApplication()
-        app.launchArguments = ["-appLanguage", "english", "-AppleLanguages", "(en)", "-AppleLocale", "en_NZ"]
-        _ = try await webShareStore(app: app, purchase: "lifetime")
-        app.launch()
+        let app = launchWithWebShareAccess()
         defer { app.terminate() }
         app.buttons["Gallery"].tap()
         app.buttons["Start Network Share"].tap()
