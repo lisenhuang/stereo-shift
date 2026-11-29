@@ -386,7 +386,7 @@ struct GalleryView: View {
                 .buttonStyle(.bordered)
                 .disabled(isImporting || isSelecting || isDeletingSelection || (!webServer.isRunning && subscriptionManager.canUseWebShare == nil))
 
-                if subscriptionManager.canUseWebShare == true && (!webServer.isRunning || webServer.offersPhotoLibrary) {
+                if subscriptionManager.canUseWebShare == true && (!webServer.isRunning || webServer.supportsPhotoSharing) {
                     WebSharePhotoAccessView(webServer: webServer)
                 } else if subscriptionManager.canUseWebShare == false {
                     Text("Web Share requires an active subscription or a lifetime purchase.")

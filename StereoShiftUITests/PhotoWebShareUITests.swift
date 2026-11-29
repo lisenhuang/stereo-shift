@@ -13,6 +13,7 @@ final class PhotoWebShareUITests: XCTestCase {
         let stop = app.buttons["Stop Web Share"]
         XCTAssertTrue(stop.waitForExistence(timeout: 10))
         XCTAssertFalse(app.buttons["confirmWebShare"].exists)
+        XCTAssertEqual(app.switches["shareIPhonePhotos"].value as? String, "0")
         let enable = app.buttons["Enable Public Link"]
         XCTAssertTrue(enable.exists)
         enable.tap()
@@ -63,6 +64,11 @@ final class PhotoWebShareUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Choose Photos & Videos"].exists)
         scope("All allowed photos and videos").tap()
         app.buttons["Done"].tap()
+        let sharePhotos = app.switches["shareIPhonePhotos"]
+        XCTAssertEqual(sharePhotos.value as? String, "0")
+        XCTAssertTrue(sharePhotos.isEnabled)
+        sharePhotos.tap()
+        XCTAssertEqual(sharePhotos.value as? String, "1")
         let qr = app.buttons["Show QR Code"]
         XCTAssertTrue(qr.waitForExistence(timeout: 15), app.debugDescription)
         qr.tap()
@@ -84,5 +90,12 @@ final class PhotoWebShareUITests: XCTestCase {
         let (image, response) = try await client.data(from: XCTUnwrap(URL(string: thumbnail, relativeTo: base)))
         XCTAssertEqual(response.mimeType, "image/jpeg")
         XCTAssertNotNil(UIImage(data: image))
+
+        app.buttons["Done"].tap()
+        app.buttons["Stop Web Share"].tap()
+        app.buttons["Start Network Share"].tap()
+        XCTAssertTrue(sharePhotos.waitForExistence(timeout: 5))
+        XCTAssertEqual(sharePhotos.value as? String, "0")
+        XCTAssertTrue(sharePhotos.isEnabled)
     }
 }

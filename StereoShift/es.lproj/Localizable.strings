@@ -335,6 +335,7 @@
 "Library access is unavailable. You can still choose individual items." = "No se puede acceder a la fototeca. Puedes seguir eligiendo elementos individuales.";
 "Add to Web Share" = "Añadir al contenido compartido";
 "Allow Photos access to browse iPhone Photos on the shared webpage." = "Permite el acceso a Fotos para explorar las fotos del iPhone desde la página web compartida.";
+"Share iPhone Photos for this session" = "Compartir Fotos del iPhone durante esta sesión";
 "Manage Shared Photos" = "Gestionar fotos compartidas";
 "All allowed photos and videos" = "Todas las fotos y vídeos permitidos";
 "Selected photos and videos" = "Fotos y vídeos seleccionados";

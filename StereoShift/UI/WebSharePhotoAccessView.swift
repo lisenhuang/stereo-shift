@@ -9,8 +9,18 @@ struct WebSharePhotoAccessView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
+            if webServer.isRunning {
+                Toggle("Share iPhone Photos for this session", isOn: Binding(
+                    get: { webServer.isSharingPhotos },
+                    set: webServer.setPhotoSharing
+                ))
+                .accessibilityIdentifier("shareIPhonePhotos")
+                .disabled(!webServer.isSharingPhotos && !PhotoWebShare.permitsBrowsing(permission))
+            }
             if !PhotoWebShare.permitsBrowsing(permission) {
                 Text("Allow Photos access to browse iPhone Photos on the shared webpage.")
+            } else if !webServer.isSharingPhotos {
+                Text("Anyone with the link and PIN can view the converted items in your StereoShift gallery.")
             } else if webServer.sharedPhotoIDs != nil {
                 Text("Sharing selected iPhone photos and videos")
             } else if permission == .limited {
@@ -107,9 +117,9 @@ private struct WebSharePhotoSettings: View {
         }
     }
 
-    // Granting access in iOS can make the library available while this sheet is still open.
+    // Apply a narrower selection before iOS restores access to an already-shared library.
     private func saveRestrictionBeforeGrantingAccess() {
-        if selectedOnly && !PhotoWebShare.permitsBrowsing(permission) {
+        if server.isSharingPhotos && selectedOnly && !PhotoWebShare.permitsBrowsing(permission) {
             server.setSharedPhotoIDs(picks.compactMap(\.itemIdentifier))
         }
     }

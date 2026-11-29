@@ -335,6 +335,7 @@
 "Library access is unavailable. You can still choose individual items." = "ライブラリにアクセスできません。項目を個別に選択できます。";
 "Add to Web Share" = "Web共有に追加";
 "Allow Photos access to browse iPhone Photos on the shared webpage." = "共有ウェブページで iPhone の写真を閲覧するには、写真へのアクセスを許可してください。";
+"Share iPhone Photos for this session" = "このセッションでiPhoneの写真を共有";
 "Manage Shared Photos" = "共有する写真を管理";
 "All allowed photos and videos" = "アクセスが許可されたすべての写真とビデオ";
 "Selected photos and videos" = "選択した写真とビデオ";

@@ -54,7 +54,9 @@ on the same Wi-Fi. To share outside this network, tap **Enable Public Link**
 and confirm. Send the public link or its QR code and give viewers the PIN separately. The phone serves photos and
 video as viewers request them. The public route streams through Cloudflare.
 
-Viewers can choose the app gallery or the photos shared from the iPhone, then filter
+Each session starts with only the in-app gallery. To include iPhone Photos, use
+**Manage Shared Photos** to choose what to share, then turn on **Share iPhone Photos for this session**.
+Viewers can then choose either source and filter
 by **Photos** or **Videos**. Open an item and use the arrows to browse. On Quest 3,
 open the HTTPS link in Meta Quest Browser and choose **Headset 3D** to see the
 stereo image in your room. Use the left thumbstick or point and click the arrows

@@ -69,7 +69,7 @@ final class PhotoWebShareTests: XCTestCase {
         }, localAddress: { nil }, photoPreferences: defaults)
         server.startGallery(photos: library)
         XCTAssertFalse(server.isRunning)
-        XCTAssertFalse(server.offersPhotoLibrary)
+        XCTAssertFalse(server.supportsPhotoSharing)
         server.enablePublicLink()
         XCTAssertEqual(server.publicLink, .off)
         server.updateWebShareAccess(true)
@@ -111,12 +111,23 @@ final class PhotoWebShareTests: XCTestCase {
         XCTAssertEqual(server.accessPIN, originalPIN)
         let (_, resumed) = try await get("/api/items")
         XCTAssertEqual(resumed.statusCode, 200)
+        XCTAssertFalse(server.isSharingPhotos)
+        let (galleryOnly, _) = try await get("/?source=photos")
+        XCTAssertFalse(String(decoding: galleryOnly, as: UTF8.self).contains("href=\"/?source=photos\""))
+        for path in ["/api/items?source=photos", "/photos/media/" + UUID().uuidString, "/photos/thumb/" + UUID().uuidString] {
+            let (_, blocked) = try await get(path)
+            XCTAssertEqual(blocked.statusCode, 403)
+        }
+        let initialGallery = try await page("gallery")
+        XCTAssertEqual(initialGallery["offersPhotos"] as? Bool, false)
+        server.setPhotoSharing(true)
         let (html, _) = try await get("/?source=photos")
         let pageHTML = String(decoding: html, as: UTF8.self)
         XCTAssertTrue(pageHTML.contains("href=\"/?source=photos\" aria-current=\"page\""))
         XCTAssertTrue(pageHTML.contains("href=\"/\""))
         let gallery = try await page("gallery")
         XCTAssertEqual(gallery["photos"] as? Bool, false)
+        XCTAssertEqual(gallery["offersPhotos"] as? Bool, true)
         let entries = try XCTUnwrap(gallery["items"] as? [[String: Any]])
         let savedItem = try XCTUnwrap(entries.first { $0["id"] as? String == saved.id })
         let galleryVideos = try await page("gallery&kind=video")
@@ -210,6 +221,14 @@ final class PhotoWebShareTests: XCTestCase {
             let id = try XCTUnwrap(UUID(uuidString: (photoPath as NSString).lastPathComponent))
             let local = try XCTUnwrap(library.item(id)?.localIdentifier)
             server.setSharedPhotoIDs([local])
+            server.setPhotoSharing(false)
+            for path in [photoPath, try XCTUnwrap(photo["thumbnailPath"] as? String), videoPath] {
+                let (_, blocked) = try await get(path)
+                XCTAssertEqual(blocked.statusCode, 403)
+            }
+            let (_, galleryStillAvailable) = try await get(savedPath)
+            XCTAssertEqual(galleryStillAvailable.statusCode, 200)
+            server.setPhotoSharing(true)
             let selection = try await page("photos")
             let selected = try XCTUnwrap(selection["items"] as? [[String: Any]])
             XCTAssertEqual(selected.compactMap { $0["mediaPath"] as? String }, [photoPath])
@@ -217,6 +236,7 @@ final class PhotoWebShareTests: XCTestCase {
             XCTAssertEqual(unavailable.statusCode, 404)
             let reopened = GalleryWebServer(runTunnel: { _, _, _ in }, localAddress: { nil }, photoPreferences: defaults)
             XCTAssertEqual(reopened.sharedPhotoIDs, [local])
+            XCTAssertFalse(reopened.isSharingPhotos)
             server.setSharedPhotoIDs([])
             let empty = try await page("photos")
             XCTAssertEqual((empty["items"] as? [[String: Any]])?.count, 0)
@@ -245,6 +265,11 @@ final class PhotoWebShareTests: XCTestCase {
             _ = try await get(savedPath)
             XCTFail("The old URL served a response after access ended")
         } catch is URLError {}
+
+        server.updateWebShareAccess(true)
+        server.startGallery(photos: library)
+        XCTAssertTrue(server.isRunning)
+        XCTAssertFalse(server.isSharingPhotos)
     }
 
     private final class NoRedirect: NSObject, URLSessionTaskDelegate {

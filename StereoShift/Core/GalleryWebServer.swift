@@ -16,7 +16,8 @@ import UIKit
 #endif
 
 final class GalleryWebServer: ObservableObject {
-    var offersPhotoLibrary: Bool { queue.sync { photos != nil } }
+    var supportsPhotoSharing: Bool { queue.sync { galleryPhotos != nil } }
+    @Published private(set) var isSharingPhotos = false
     @Published private(set) var sharedPhotoIDs: [String]?
     private let photoPreferences: UserDefaults
     private static let sharedPhotoIDsKey = "webShareSelectedPhotoIdentifiers"
@@ -47,6 +48,8 @@ final class GalleryWebServer: ObservableObject {
     // Live selection, scope and encoder ownership are confined to the same queue as PIN authentication.
     private var liveVideo: LiveWebVideo?
     private var liveOnly = false
+    private var galleryPhotos: PhotoWebShare?
+    // Only this reference grants web requests access to the iOS Photos library.
     private var photos: PhotoWebShare?
     private var photoObserver: PhotoWebLibraryObserver?
     private var hasWebShareAccess = false
@@ -169,17 +172,36 @@ final class GalleryWebServer: ObservableObject {
         guard hasWebShareAccess, !isRunning else { return }
         queue.sync {
             library?.selectedIDs = sharedPhotoIDs.map(Set.init)
-            photos = library
+            galleryPhotos = library
         }
         start()
-        refreshPhotoAccess()
+    }
+
+    func setPhotoSharing(_ enabled: Bool) {
+        guard isRunning, supportsPhotoSharing, enabled != isSharingPhotos else { return }
+        guard !enabled || hasWebShareAccess else { return }
+        queue.sync {
+            photos = enabled ? galleryPhotos : nil
+            photoScopeVersion = UUID()
+            if !enabled {
+                cancelPhotoRequests()
+                if livePhotoID != nil { cancelLivePlayback() }
+            }
+        }
+        isSharingPhotos = enabled
+        if enabled {
+            refreshPhotoAccess()
+        } else if let observer = photoObserver {
+            PHPhotoLibrary.shared().unregisterChangeObserver(observer)
+            photoObserver = nil
+        }
     }
 
     func setSharedPhotoIDs(_ ids: [String]?) {
         guard ids != sharedPhotoIDs else { return }
         let allowed = ids.map(Set.init)
         queue.sync {
-            photos?.selectedIDs = allowed
+            galleryPhotos?.selectedIDs = allowed
             photoScopeVersion = UUID()
             cancelPhotoRequests()
             checkPhotoRequests()
@@ -206,7 +228,7 @@ final class GalleryWebServer: ObservableObject {
     }
 
     func refreshPhotoAccess() {
-        guard offersPhotoLibrary else { return }
+        guard isSharingPhotos else { return }
         if photoObserver == nil, PhotoWebShare.permitsBrowsing(PHPhotoLibrary.authorizationStatus(for: .readWrite)) {
             let observer = PhotoWebLibraryObserver { [weak self] in
                 self?.queue.async { [weak self] in
@@ -365,12 +387,14 @@ final class GalleryWebServer: ObservableObject {
             galleryImageTasks.removeAll()
             cancelPhotoRequests()
             photos = nil
+            galleryPhotos = nil
             cancelLivePlayback()
             liveVideo = nil
             liveOnly = false
             authorizedSessionTokens.removeAll()
         }
         isRunning = false
+        isSharingPhotos = false
         isSharingLiveVideo = false
         releaseScreenAwakeLockIfNeeded()
     }
@@ -702,7 +726,7 @@ final class GalleryWebServer: ObservableObject {
                 )
             }
 
-            let payload = GalleryPayload(liveVideoPath: liveVideo?.path, liveOnly: liveOnly, items: payloadItems,
+            let payload = GalleryPayload(liveVideoPath: liveVideo?.path, liveOnly: liveOnly, offersPhotos: photos != nil, items: payloadItems,
                                          hasMore: offset + payloadItems.count < allItems.count)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.withoutEscapingSlashes]
@@ -760,7 +784,7 @@ final class GalleryWebServer: ObservableObject {
                 send(GalleryHTTPResponse(503, headers: ["Retry-After": "1"]), headOnly: false, on: connection)
                 return
             }
-            let previews = photos ?? galleryPreviews
+            let previews = galleryPhotos ?? galleryPreviews
             galleryImageTasks[key] = Task.detached(priority: .userInitiated) { [weak self] in
                 let result: GalleryHTTPResponse
                 do {
@@ -3598,6 +3622,7 @@ final class GalleryWebServer: ObservableObject {
         }
         if (response.status === 403 && source === 'photos') {
           state.photoAccessVersion = response.headers.get('X-Photo-Access-Version');
+          if (!state.photoAccessVersion) { location.replace('/'); return; }
           emptyState.textContent = 'Allow Photos access for StereoShift on the sharing iPhone, then select Refresh.';
           emptyState.style.display = 'block';
           return;
@@ -3608,6 +3633,10 @@ final class GalleryWebServer: ObservableObject {
 
         const payload = await response.json();
         if (request.signal.aborted) return;
+        if (typeof payload.offersPhotos === 'boolean' && payload.offersPhotos !== Boolean(document.querySelector('nav.sources'))) {
+          location.reload();
+          return;
+        }
         state.photoAccessVersion = payload.photoAccessVersion;
         state.livePath = payload.liveVideoPath;
         state.liveOnly = payload.liveOnly;
@@ -4183,7 +4212,7 @@ final class GalleryWebServer: ObservableObject {
       checkingPhotoAccess = true;
       try {
         const response = await fetch('/api/photos-access', { cache: 'no-store' });
-        if (response.redirected) { location.replace('/'); return; }
+        if (response.redirected || response.status === 404) { location.replace('/'); return; }
         if (response.ok && (await response.text()) !== state.photoAccessVersion) {
           const item = state.activeItem;
           const listedCount = state.items.length;
@@ -4291,6 +4320,7 @@ private struct GalleryPayload: Encodable {
     let liveVideoPath: String?
     let liveOnly: Bool
     var photos = false
+    var offersPhotos: Bool?
     var photoAccessVersion: String?
     let items: [GalleryPayloadItem]
     let hasMore: Bool
