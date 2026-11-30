@@ -44,7 +44,7 @@ struct WebSharePhotoAccessView: View {
 }
 
 private struct WebSharePhotoSettings: View {
-    let server: GalleryWebServer
+    @ObservedObject var server: GalleryWebServer
     @Binding var permission: PHAuthorizationStatus
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
@@ -54,11 +54,11 @@ private struct WebSharePhotoSettings: View {
     @State private var prepared: PreparedWebPhotoSelection?
     @State private var preparationError: String?
     @State private var retry = 0
-    private let selectionLifetime: UUID
+    @State private var selectionLifetime: UUID
 
     init(server: GalleryWebServer, permission: Binding<PHAuthorizationStatus>) {
         self.server = server
-        selectionLifetime = server.pickerLifetime
+        _selectionLifetime = State(initialValue: server.pickerLifetime)
         _permission = permission
         _selectedOnly = State(initialValue: server.sharedPhotoIDs != nil)
         let saved = server.sharedPhotoIDs ?? []
@@ -131,6 +131,9 @@ private struct WebSharePhotoSettings: View {
                 } catch {
                     if !Task.isCancelled { preparationError = error.localizedDescription }
                 }
+            }
+            .onChange(of: server.pickerLifetime) { _, lifetime in
+                if lifetime != selectionLifetime { dismiss() }
             }
             .navigationTitle("Manage Shared Photos")
             .navigationBarTitleDisplayMode(.inline)
