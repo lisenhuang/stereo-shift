@@ -2,6 +2,7 @@ import AVFoundation
 import CoreTransferable
 import ImageIO
 import PhotosUI
+import SwiftUI
 import UniformTypeIdentifiers
 
 // The picker lends us its URL only for the import callback. Own a protected copy

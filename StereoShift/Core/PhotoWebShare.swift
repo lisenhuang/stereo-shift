@@ -56,7 +56,9 @@ final class PhotoWebShare {
         options.includeHiddenAssets = false
         let assets = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: options)
         var visible = Set<String>()
-        assets.enumerateObjects { asset, _, _ in visible.insert(asset.localIdentifier) }
+        assets.enumerateObjects { asset, _, _ in
+            if !asset.isHidden { visible.insert(asset.localIdentifier) }
+        }
         return visible
     }
 
