@@ -1,6 +1,7 @@
 import AVFoundation
 import ImageIO
 import Photos
+import PhotosUI
 import UIKit
 import WebKit
 import UniformTypeIdentifiers
@@ -165,6 +166,51 @@ final class PhotoWebShareTests: XCTestCase {
         let stereoHEIC = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "web-stereo-photo", withExtension: "heic"))
         let stereoPreview = try await verifyGalleryHEIC(stereoHEIC)
         XCTAssertEqual(UIImage(data: stereoPreview)?.cgImage?.width, 512)
+
+        // The locked album is outside PhotoKit's fetch results. Supply the same HEIC and
+        // movie representations a picker would vend without granting library access.
+        let hiddenPhoto = PhotosPickerItem(itemIdentifier: UUID().uuidString)
+        let hiddenMovie = PhotosPickerItem(itemIdentifier: UUID().uuidString)
+        let picks = try await PreparedWebPhotoSelection(picks: [hiddenPhoto, hiddenMovie], existing: []) { pick in
+            let isPhoto = pick == hiddenPhoto
+            return try WebSharePickedFile(copying: isPhoto ? stereoHEIC : url, kind: isPhoto ? .image : .video)
+        }
+        XCTAssertTrue(picks.libraryIDs.isEmpty)
+        server.setSharedPhotoIDs(picks.libraryIDs, picked: picks.items)
+        let restricted = try await page("photos")
+        let picked = try XCTUnwrap(restricted["items"] as? [[String: Any]])
+        XCTAssertEqual(picked.compactMap { $0["type"] as? String }, ["image", "video"])
+        let secondPage = try await page("photos&offset=1&limit=1")
+        XCTAssertEqual((secondPage["items"] as? [[String: Any]])?.first?["type"] as? String, "video")
+        let hiddenPath = try XCTUnwrap(picked[0]["mediaPath"] as? String)
+        let hiddenThumbnail = try XCTUnwrap(picked[0]["thumbnailPath"] as? String)
+        let moviePath = try XCTUnwrap(picked[1]["mediaPath"] as? String)
+        let (hiddenPreview, hiddenResponse) = try await get(hiddenPath)
+        XCTAssertEqual(hiddenResponse.statusCode, 200)
+        XCTAssertEqual(UIImage(data: hiddenPreview)?.cgImage?.width, 512)
+        let (thumbnail, _) = try await get(hiddenThumbnail)
+        XCTAssertNotNil(UIImage(data: thumbnail))
+        let (_, movieHead) = try await get(moviePath, "HEAD")
+        XCTAssertEqual(movieHead.mimeType, "video/mp4")
+        let fromPreferences = GalleryWebServer(runTunnel: { _, _, _ in }, localAddress: { nil }, photoPreferences: defaults)
+        XCTAssertEqual(fromPreferences.sharedPhotoIDs, [])
+        XCTAssertTrue(fromPreferences.pickedPhotoItems.isEmpty)
+        let edited = try await PreparedWebPhotoSelection(picks: [hiddenMovie], existing: picks.items) { _ in
+            XCTFail("An unchanged picker result should reuse its session file")
+            return nil
+        }
+        server.setSharedPhotoIDs(edited.libraryIDs, picked: edited.items)
+        for path in [hiddenPath, hiddenThumbnail] {
+            let (_, removed) = try await get(path)
+            XCTAssertEqual(removed.statusCode, 404)
+        }
+        server.setPhotoSharing(false)
+        server.setPhotoSharing(true)
+        let (_, expiredMovie) = try await get(moviePath, "HEAD")
+        XCTAssertTrue([403, 404].contains(expiredMovie.statusCode))
+        server.setSharedPhotoIDs(nil)
+        let (_, allExcludesPicked) = try await get(hiddenPath)
+        XCTAssertTrue([403, 404].contains(allExcludesPicked.statusCode))
 
         if library.isAvailable {
             let system = try await page("photos")

@@ -341,6 +341,7 @@
 "Selected photos and videos" = "選択した写真とビデオ";
 "iOS Photos permission" = "iOSの写真へのアクセス権";
 "Photos access is off" = "写真へのアクセスはオフです";
+"Hidden items you choose are shared for this session only." = "選択した非表示の項目は、このセッション中のみ共有されます。";
 "Only items allowed in iOS can appear on the webpage." = "ウェブページには、iOSでアクセスが許可された項目のみが表示されます。";
 "Enable Public Link" = "公開リンクを有効にする";
 "Enable public link?" = "公開リンクを有効にしますか？";

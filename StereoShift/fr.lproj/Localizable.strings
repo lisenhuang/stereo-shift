@@ -341,6 +341,7 @@
 "Selected photos and videos" = "Photos et vidéos sélectionnées";
 "iOS Photos permission" = "Accès aux photos dans iOS";
 "Photos access is off" = "L’accès aux photos est désactivé";
+"Hidden items you choose are shared for this session only." = "Les éléments masqués que vous choisissez sont partagés uniquement pendant cette session.";
 "Only items allowed in iOS can appear on the webpage." = "Seuls les éléments autorisés dans iOS peuvent apparaître sur la page web.";
 "Enable Public Link" = "Activer le lien public";
 "Enable public link?" = "Activer le lien public ?";

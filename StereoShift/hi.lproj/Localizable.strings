@@ -341,6 +341,7 @@
 "Selected photos and videos" = "चुनी गई फ़ोटो और वीडियो";
 "iOS Photos permission" = "iOS में फ़ोटो की अनुमति";
 "Photos access is off" = "फ़ोटो का ऐक्सेस बंद है";
+"Hidden items you choose are shared for this session only." = "आप जो छिपे हुए आइटम चुनते हैं, वे केवल इस सत्र के दौरान साझा किए जाते हैं।";
 "Only items allowed in iOS can appear on the webpage." = "वेबपेज पर केवल वही आइटम दिख सकते हैं जिनकी अनुमति iOS में दी गई है।";
 "Enable Public Link" = "सार्वजनिक लिंक चालू करें";
 "Enable public link?" = "सार्वजनिक लिंक चालू करें?";

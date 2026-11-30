@@ -341,6 +341,7 @@
 "Selected photos and videos" = "선택한 사진 및 비디오";
 "iOS Photos permission" = "iOS 사진 접근 권한";
 "Photos access is off" = "사진 접근이 꺼져 있습니다";
+"Hidden items you choose are shared for this session only." = "선택한 가려진 항목은 이번 세션에서만 공유됩니다.";
 "Only items allowed in iOS can appear on the webpage." = "iOS에서 접근을 허용한 항목만 웹페이지에 표시됩니다.";
 "Enable Public Link" = "공개 링크 켜기";
 "Enable public link?" = "공개 링크를 켤까요?";

@@ -341,6 +341,7 @@
 "Selected photos and videos" = "选定的照片和视频";
 "iOS Photos permission" = "iOS 照片权限";
 "Photos access is off" = "照片访问权限已关闭";
+"Hidden items you choose are shared for this session only." = "你选择的隐藏项目仅在本次会话中共享。";
 "Only items allowed in iOS can appear on the webpage." = "网页上只能显示 iOS 允许访问的项目。";
 "Enable Public Link" = "启用公开链接";
 "Enable public link?" = "启用公开链接？";
