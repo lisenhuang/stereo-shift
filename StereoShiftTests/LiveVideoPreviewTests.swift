@@ -22,9 +22,9 @@ final class LiveVideoPreviewTests: XCTestCase {
         XCTAssertEqual(first.width, 192)
         XCTAssertEqual(first.height, StereoFocusDots.outputHeight(width: 192, height: 144, enabled: true))
         XCTAssertEqual(preview.duration, 14, accuracy: 0.15)
-        XCTAssertTrue(preview.isMuted)
-        preview.toggleSound()
         XCTAssertFalse(preview.isMuted)
+        preview.toggleSound()
+        XCTAssertTrue(preview.isMuted)
 
         try await waitFor(preview) { preview.position > 0 && preview.image !== first }
         preview.pause()
@@ -44,6 +44,8 @@ final class LiveVideoPreviewTests: XCTestCase {
         let loopPosition = preview.position
         try await Task.sleep(for: .milliseconds(350))
         XCTAssertEqual(preview.position, loopPosition)
+        XCTAssertTrue(preview.isMuted)
+        preview.toggleSound()
         XCTAssertFalse(preview.isMuted)
         task.cancel()
         await task.value

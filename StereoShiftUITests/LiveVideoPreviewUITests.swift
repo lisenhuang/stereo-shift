@@ -33,6 +33,8 @@ final class LiveVideoPreviewUITests: XCTestCase {
         add(attachment)
         app.buttons["Pause"].tap()
         XCTAssertTrue(app.buttons["Play"].exists)
+        app.buttons["Mute"].tap()
+        XCTAssertTrue(app.buttons["Unmute"].exists)
         app.buttons["Unmute"].tap()
         XCTAssertTrue(app.buttons["Mute"].exists)
         app.buttons["Close"].tap()

@@ -32,7 +32,7 @@ final class LiveVideoPreview: ObservableObject {
     @Published private(set) var position = 0.0
     @Published private(set) var duration = 0.0
     @Published private(set) var isPlaying = false
-    @Published private(set) var isMuted = true
+    @Published private(set) var isMuted = false
     @Published private(set) var errorMessage: String?
 
     private let player = AVPlayer()
