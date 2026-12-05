@@ -19,6 +19,8 @@ final class GalleryWebServer: ObservableObject {
     var supportsPhotoSharing: Bool { queue.sync { galleryPhotos != nil } }
     @Published private(set) var isSharingPhotos = false
     @Published private(set) var sharedPhotoIDs: [String]?
+    @Published private(set) var pickerLifetime = UUID()
+    private(set) var pickedPhotoItems: [WebSharePickedItem] = []
     private let photoPreferences: UserDefaults
     private static let sharedPhotoIDsKey = "webShareSelectedPhotoIdentifiers"
     private var photoScopeVersion = UUID()
@@ -80,6 +82,9 @@ final class GalleryWebServer: ObservableObject {
     private static let maxFailedAuthAttempts = 10
 
     init(runTunnel: @escaping GalleryQuickTunnel.Runner = GalleryQuickTunnel.run, localAddress: @escaping () -> String? = GalleryWebServer.localShareIPv4Address, photoPreferences: UserDefaults = .standard) {
+        // Earlier builds kept session copies here. Remove leftovers from interrupted sessions.
+        let oldPickerDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("WebSharePicker", isDirectory: true)
+        try? FileManager.default.removeItem(at: oldPickerDirectory)
         self.photoPreferences = photoPreferences
         self.sharedPhotoIDs = photoPreferences.stringArray(forKey: Self.sharedPhotoIDsKey)
         self.runTunnel = runTunnel
@@ -172,6 +177,7 @@ final class GalleryWebServer: ObservableObject {
         guard hasWebShareAccess, !isRunning else { return }
         queue.sync {
             library?.selectedIDs = sharedPhotoIDs.map(Set.init)
+            library?.pickedItems = pickedPhotoItems
             galleryPhotos = library
         }
         start()
@@ -188,6 +194,10 @@ final class GalleryWebServer: ObservableObject {
                 if livePhotoID != nil { cancelLivePlayback() }
             }
         }
+        if !enabled {
+            pickerLifetime = UUID()
+            setSharedPhotoIDs(sharedPhotoIDs)
+        }
         isSharingPhotos = enabled
         if enabled {
             refreshPhotoAccess()
@@ -197,16 +207,19 @@ final class GalleryWebServer: ObservableObject {
         }
     }
 
-    func setSharedPhotoIDs(_ ids: [String]?) {
-        guard ids != sharedPhotoIDs else { return }
+    func setSharedPhotoIDs(_ ids: [String]?, picked: [WebSharePickedItem] = []) {
+        let sessionItems = ids == nil ? [] : picked
+        guard ids != sharedPhotoIDs || sessionItems.map(\.id) != pickedPhotoItems.map(\.id) else { return }
         let allowed = ids.map(Set.init)
         queue.sync {
             galleryPhotos?.selectedIDs = allowed
+            galleryPhotos?.pickedItems = sessionItems
             photoScopeVersion = UUID()
             cancelPhotoRequests()
             checkPhotoRequests()
         }
         photoPreferences.set(ids, forKey: Self.sharedPhotoIDsKey)
+        pickedPhotoItems = sessionItems
         sharedPhotoIDs = ids
     }
 
@@ -224,7 +237,15 @@ final class GalleryWebServer: ObservableObject {
                 for connection in connections.values { connection.cancel() }
             }
         }
-        if allowed == false && isRunning { stop() }
+        if allowed == false {
+            if isRunning {
+                stop()
+            } else {
+                // Settings can hold a picker selection before the gallery server starts.
+                pickerLifetime = UUID()
+                setSharedPhotoIDs(sharedPhotoIDs)
+            }
+        }
     }
 
     func refreshPhotoAccess() {
@@ -232,9 +253,8 @@ final class GalleryWebServer: ObservableObject {
         if photoObserver == nil, PhotoWebShare.permitsBrowsing(PHPhotoLibrary.authorizationStatus(for: .readWrite)) {
             let observer = PhotoWebLibraryObserver { [weak self] in
                 self?.queue.async { [weak self] in
-                    if PHPhotoLibrary.authorizationStatus(for: .readWrite) == .limited {
-                        self?.photoScopeVersion = UUID()
-                    }
+                    // Hiding an ordinary asset also changes the share under full library access.
+                    self?.photoScopeVersion = UUID()
                     self?.checkPhotoRequests()
                 }
             }
@@ -246,10 +266,10 @@ final class GalleryWebServer: ObservableObject {
 
     private func checkPhotoRequests() {
         guard let photos else { return }
-        for (key, request) in photoTasks where photos.item(request.assetID) == nil {
+        for (key, request) in photoTasks where photos.sharedItem(request.assetID) == nil {
             cancelPhotoRequest(key)
         }
-        if let id = livePhotoID, photos.item(id) == nil { cancelLivePlayback() }
+        if let id = livePhotoID, photos.sharedItem(id) == nil { cancelLivePlayback() }
     }
 
     private func cancelPhotoRequests() {
@@ -390,12 +410,15 @@ final class GalleryWebServer: ObservableObject {
             galleryImageTasks.removeAll()
             cancelPhotoRequests()
             photos = nil
+            galleryPhotos?.pickedItems.removeAll()
             galleryPhotos = nil
             cancelLivePlayback()
             liveVideo = nil
             liveOnly = false
             authorizedSessionTokens.removeAll()
         }
+        pickerLifetime = UUID()
+        pickedPhotoItems.removeAll()
         isRunning = false
         isSharingPhotos = false
         isSharingLiveVideo = false
@@ -582,7 +605,7 @@ final class GalleryWebServer: ObservableObject {
                 guard let photos, photos.isAvailable else { return GalleryHTTPResponse(403) }
                 let parts = request.path.split(separator: "/", omittingEmptySubsequences: false)
                 guard parts.count == 4, parts[2] == "thumb" || parts[2] == "media",
-                      let id = UUID(uuidString: String(parts[3])), let item = photos.item(id) else {
+                      let id = UUID(uuidString: String(parts[3])), let item = photos.sharedItem(id) else {
                     return GalleryHTTPResponse(404)
                 }
                 let thumbnail = parts[2] == "thumb"
@@ -853,7 +876,7 @@ final class GalleryWebServer: ObservableObject {
                 self.queue.async {
                     guard self.photoTasks[key] != nil, self.connections[key] != nil,
                           self.servingID != nil, self.photos === photos, self.isAuthorized(request: selection.request),
-                          photos.item(selection.id) != nil else { connection.cancel(); return }
+                          photos.sharedItem(selection.id) != nil else { connection.cancel(); return }
                     if let video = resolved.liveVideo {
                         self.photoTasks.removeValue(forKey: key)
                         self.sendLiveVideo(video, headOnly: false, on: connection, viewerCookie: viewerCookie, photoID: selection.id, startSeconds: selection.request.playbackStart)
@@ -4238,7 +4261,7 @@ final class GalleryWebServer: ObservableObject {
           const item = state.activeItem;
           const listedCount = state.items.length;
           if (item?.mediaPath.startsWith('/photos/media/')) {
-            // Limited Photos access can change when an unrelated asset is edited.
+            // A library change may affect an unrelated asset.
             // Check the open item itself before interrupting its image or video.
             let access;
             try { access = await fetch(item.mediaPath, { method: 'HEAD', cache: 'no-store' }); }

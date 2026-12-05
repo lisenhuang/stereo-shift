@@ -334,13 +334,14 @@
 "Full library access" = "وصول كامل إلى المكتبة";
 "Library access is unavailable. You can still choose individual items." = "الوصول إلى المكتبة غير متاح. لا يزال بإمكانك اختيار عناصر منفردة.";
 "Add to Web Share" = "إضافة إلى مشاركة الويب";
-"Allow Photos access to browse iPhone Photos on the shared webpage." = "اسمح بالوصول إلى الصور لتصفح صور iPhone على صفحة الويب المشتركة.";
+"You can choose individual photos and videos without granting library access." = "يمكنك اختيار صور ومقاطع فيديو محددة دون منح الإذن بالوصول إلى مكتبة الصور.";
 "Share iPhone Photos for this session" = "مشاركة صور iPhone خلال هذه الجلسة";
 "Manage Shared Photos" = "إدارة الصور المشتركة";
 "All allowed photos and videos" = "كل الصور ومقاطع الفيديو المسموح بها";
 "Selected photos and videos" = "صور ومقاطع فيديو محددة";
 "iOS Photos permission" = "إذن الوصول إلى الصور في iOS";
 "Photos access is off" = "الوصول إلى الصور متوقف";
+"Hidden items you choose are shared for this session only." = "تُشارَك العناصر المخفية التي تختارها في هذه الجلسة فقط.";
 "Only items allowed in iOS can appear on the webpage." = "لا تظهر على صفحة الويب إلا العناصر المسموح بها في iOS.";
 "Enable Public Link" = "تفعيل الرابط العام";
 "Enable public link?" = "هل تريد تفعيل الرابط العام؟";

@@ -28,6 +28,7 @@ final class PhotoWebShare {
     private let strength: Float
     private let options: Stereo3DOptions
     var selectedIDs: Set<String>?
+    var pickedItems: [WebSharePickedItem] = []
     private var localIDs = [UUID: String]()
     private var webIDs = [String: UUID]()
 
@@ -45,7 +46,21 @@ final class PhotoWebShare {
         status == .authorized || status == .limited
     }
 
-    var isAvailable: Bool { Self.permitsBrowsing(PHPhotoLibrary.authorizationStatus(for: .readWrite)) }
+    private static var canReadLibrary: Bool { permitsBrowsing(PHPhotoLibrary.authorizationStatus(for: .readWrite)) }
+
+    var isAvailable: Bool { Self.canReadLibrary || (selectedIDs != nil && !pickedItems.isEmpty) }
+
+    static func visibleIdentifiers(_ ids: [String]) -> Set<String> {
+        guard !ids.isEmpty, canReadLibrary else { return [] }
+        let options = PHFetchOptions()
+        options.includeHiddenAssets = false
+        let assets = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: options)
+        var visible = Set<String>()
+        assets.enumerateObjects { asset, _, _ in
+            if !asset.isHidden { visible.insert(asset.localIdentifier) }
+        }
+        return visible
+    }
 
     private var fetchOptions: PHFetchOptions {
         let options = PHFetchOptions()
@@ -57,20 +72,34 @@ final class PhotoWebShare {
     }
 
     func page(offset: Int, limit: Int, kind: GalleryMediaType? = nil) -> (items: [GalleryPayloadItem], hasMore: Bool) {
-        guard isAvailable, selectedIDs?.isEmpty != true else { return ([], false) }
+        guard isAvailable else { return ([], false) }
+        let picked = selectedIDs == nil ? [] : pickedItems.filter { kind == nil || $0.kind == kind }
         let options = fetchOptions
         if let kind {
             let type: PHAssetMediaType = kind == .video ? .video : .image
             options.predicate = NSPredicate(format: "mediaType == %d", type.rawValue)
         }
-        let assets = selectedIDs.map { PHAsset.fetchAssets(withLocalIdentifiers: Array($0), options: options) }
-            ?? PHAsset.fetchAssets(with: options)
-        let count = assets.count
+        let assets: PHFetchResult<PHAsset>?
+        if !Self.canReadLibrary || selectedIDs?.isEmpty == true {
+            assets = nil
+        } else if let selectedIDs {
+            assets = PHAsset.fetchAssets(withLocalIdentifiers: Array(selectedIDs), options: options)
+        } else {
+            assets = PHAsset.fetchAssets(with: options)
+        }
+        let count = picked.count + (assets?.count ?? 0)
         guard offset < count else { return ([], false) }
         let end = offset + min(limit, count - offset)
         let formatter = ISO8601DateFormatter()
-        let items = (offset..<end).map { index in
-            let asset = assets.object(at: index)
+        let items = (offset..<end).compactMap { index -> GalleryPayloadItem? in
+            if index < picked.count {
+                let item = picked[index]
+                let video = item.kind == .video
+                return GalleryPayloadItem(id: "\(video ? "Video" : "Photo") \(index + 1)", type: item.kind.rawValue,
+                    createdAt: "", mediaPath: "/photos/media/\(item.id.uuidString)", thumbnailPath: "/photos/thumb/\(item.id.uuidString)",
+                    live: video)
+            }
+            guard let asset = assets?.object(at: index - picked.count) else { return nil }
             let local = asset.localIdentifier
             let id = webIDs[local] ?? UUID()
             webIDs[local] = id
@@ -87,10 +116,44 @@ final class PhotoWebShare {
     }
 
     func item(_ id: UUID) -> PHAsset? {
-        guard isAvailable, let local = localIDs[id], selectedIDs?.contains(local) != false,
+        guard Self.canReadLibrary, let local = localIDs[id], selectedIDs?.contains(local) != false,
               let asset = PHAsset.fetchAssets(withLocalIdentifiers: [local], options: fetchOptions).firstObject,
               !asset.isHidden else { return nil }
         return asset
+    }
+
+    func sharedItem(_ id: UUID) -> WebSharePhotoItem? {
+        if selectedIDs != nil, let picked = pickedItems.first(where: { $0.id == id }) { return .picked(picked) }
+        return item(id).map(WebSharePhotoItem.library)
+    }
+
+    func response(for source: WebSharePhotoItem, thumbnail: Bool, input: WebStereoInput, compact: Bool) async throws -> GalleryHTTPResponse {
+        try Task.checkCancellation()
+        switch source {
+        case .library(let asset):
+            return try await response(for: asset, thumbnail: thumbnail, input: input, compact: compact)
+        case .picked(let item):
+            let media = try await item.loadMedia()
+            try Task.checkCancellation()
+            let image: CGImage
+            if item.kind == .video {
+                let video = WebSharePickedVideo(media: media)
+                if thumbnail {
+                    image = try await video.thumbnail()
+                } else {
+                    let layout = try await WebStereoMedia.videoLayout(video.asset, filename: media.filename, spatial: false, input: input)
+                    return GalleryHTTPResponse(liveVideo: LiveWebVideo(asset: video.asset, layout: layout,
+                        strength: strength, options: options, depthEstimator: depthEstimator, pickedVideo: video))
+                }
+            } else if thumbnail {
+                image = try media.imageThumbnail()
+            } else {
+                image = try await previewImage(data: media.data, filename: media.filename, spatial: false, input: input,
+                                               eyeLimit: compact ? Self.compactEyeLimit : Self.previewEyeLimit)
+            }
+            try Task.checkCancellation()
+            return GalleryHTTPResponse(200, ["Content-Type": "image/jpeg"], body: GalleryResponseBody(try AppGalleryLibrary.jpegData(for: image)))
+        }
     }
 
     func response(for item: PHAsset, thumbnail: Bool, input: WebStereoInput = .auto, compact: Bool = false) async throws -> GalleryHTTPResponse {

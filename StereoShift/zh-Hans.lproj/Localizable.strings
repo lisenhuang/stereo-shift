@@ -334,13 +334,14 @@
 "Full library access" = "完全访问图库";
 "Library access is unavailable. You can still choose individual items." = "无法访问图库。你仍可单独选择要分享的项目。";
 "Add to Web Share" = "添加到网页共享";
-"Allow Photos access to browse iPhone Photos on the shared webpage." = "允许访问照片后，即可在共享网页上浏览 iPhone 照片。";
+"You can choose individual photos and videos without granting library access." = "无需授予照片图库访问权限，也可以单独选择照片和视频。";
 "Share iPhone Photos for this session" = "仅在本次共享中分享 iPhone 照片";
 "Manage Shared Photos" = "管理共享照片";
 "All allowed photos and videos" = "所有允许访问的照片和视频";
 "Selected photos and videos" = "选定的照片和视频";
 "iOS Photos permission" = "iOS 照片权限";
 "Photos access is off" = "照片访问权限已关闭";
+"Hidden items you choose are shared for this session only." = "你选择的隐藏项目仅在本次会话中共享。";
 "Only items allowed in iOS can appear on the webpage." = "网页上只能显示 iOS 允许访问的项目。";
 "Enable Public Link" = "启用公开链接";
 "Enable public link?" = "启用公开链接？";

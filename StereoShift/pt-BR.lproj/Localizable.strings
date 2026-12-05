@@ -334,13 +334,14 @@
 "Full library access" = "Acesso total à fototeca";
 "Library access is unavailable. You can still choose individual items." = "A fototeca está indisponível. Você ainda pode escolher itens individuais.";
 "Add to Web Share" = "Adicionar ao compartilhamento web";
-"Allow Photos access to browse iPhone Photos on the shared webpage." = "Permita o acesso às Fotos para navegar pelas fotos do iPhone na página compartilhada.";
+"You can choose individual photos and videos without granting library access." = "Você pode escolher fotos e vídeos específicos sem permitir o acesso à fototeca.";
 "Share iPhone Photos for this session" = "Compartilhar as fotos do iPhone nesta sessão";
 "Manage Shared Photos" = "Gerenciar fotos compartilhadas";
 "All allowed photos and videos" = "Todas as fotos e vídeos permitidos";
 "Selected photos and videos" = "Fotos e vídeos selecionados";
 "iOS Photos permission" = "Permissão de acesso às Fotos no iOS";
 "Photos access is off" = "O acesso às Fotos está desativado";
+"Hidden items you choose are shared for this session only." = "Os itens ocultos que você escolher serão compartilhados apenas durante esta sessão.";
 "Only items allowed in iOS can appear on the webpage." = "Somente os itens permitidos no iOS podem aparecer na página compartilhada.";
 "Enable Public Link" = "Ativar link público";
 "Enable public link?" = "Ativar o link público?";

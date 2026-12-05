@@ -334,13 +334,14 @@
 "Full library access" = "Full library access";
 "Library access is unavailable. You can still choose individual items." = "Library access is unavailable. You can still choose individual items.";
 "Add to Web Share" = "Add to Web Share";
-"Allow Photos access to browse iPhone Photos on the shared webpage." = "Allow Photos access to browse iPhone Photos on the shared webpage.";
+"You can choose individual photos and videos without granting library access." = "You can choose individual photos and videos without granting library access.";
 "Share iPhone Photos for this session" = "Share iPhone Photos for this session";
 "Manage Shared Photos" = "Manage Shared Photos";
 "All allowed photos and videos" = "All allowed photos and videos";
 "Selected photos and videos" = "Selected photos and videos";
 "iOS Photos permission" = "iOS Photos permission";
 "Photos access is off" = "Photos access is off";
+"Hidden items you choose are shared for this session only." = "Hidden items you choose are shared for this session only.";
 "Only items allowed in iOS can appear on the webpage." = "Only items allowed in iOS can appear on the webpage.";
 "Enable Public Link" = "Enable Public Link";
 "Enable public link?" = "Enable public link?";

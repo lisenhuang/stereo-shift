@@ -13,9 +13,11 @@ struct LiveWebVideo {
     let strength: Float
     let options: Stereo3DOptions
     let depthEstimator: DepthEstimator
+    private let pickedVideo: WebSharePickedVideo?
 
-    init(asset: AVAsset, layout: WebVideoLayout = .mono, strength: Float, options: Stereo3DOptions, depthEstimator: DepthEstimator) {
+    init(asset: AVAsset, layout: WebVideoLayout = .mono, strength: Float, options: Stereo3DOptions, depthEstimator: DepthEstimator, pickedVideo: WebSharePickedVideo? = nil) {
         self.asset = asset
+        self.pickedVideo = pickedVideo
         self.layout = layout
         self.strength = strength
         self.options = options

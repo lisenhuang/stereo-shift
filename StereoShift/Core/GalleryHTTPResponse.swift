@@ -1,5 +1,4 @@
 import Foundation
-import Photos
 
 /// Each HTTP consumer owns a cursor. The transport reads again only when the viewer is ready.
 final class GalleryResponseBody {
@@ -45,7 +44,7 @@ final class GalleryResponseBody {
 
 struct PhotoWebRequest {
     let id: UUID
-    let item: PHAsset
+    let item: WebSharePhotoItem
     let thumbnail: Bool
     let request: GalleryHTTPRequest
 }
