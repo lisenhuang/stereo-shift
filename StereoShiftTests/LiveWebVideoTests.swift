@@ -15,6 +15,12 @@ final class LiveWebVideoTests: XCTestCase {
         for (source, expected) in cases {
             XCTAssertEqual(LiveWebEncoder.eyeSize(for: source), expected)
         }
+        for resolution in WebVideoResolution.allCases {
+            XCTAssertEqual(LiveWebEncoder.eyeSize(for: CGSize(width: 2160, height: 3840), resolution: resolution),
+                           CGSize(width: resolution.rawValue, height: resolution.longEdge))
+            XCTAssertEqual(LiveWebEncoder.eyeSize(for: CGSize(width: 640, height: 360), resolution: resolution),
+                           CGSize(width: 640, height: 360))
+        }
     }
 
     func testLiveDecoderProducesMetalCompatibleFrames() async throws {
@@ -231,8 +237,29 @@ final class LiveWebVideoTests: XCTestCase {
                                   depthEstimator: source.depthEstimator)
         server.shareLiveVideo(silent)
         let (silentBytes, silentResponse) = try await request(silent.path)
-        XCTAssertEqual(silentResponse.value(forHTTPHeaderField: "Content-Type"), "video/mp4; codecs=\"\(LiveWebEncoder.videoCodec)\"")
+        XCTAssertEqual(silentResponse.value(forHTTPHeaderField: "Content-Type"), "video/mp4; codecs=\"\(WebVideoResolution.p720.encoding.codec)\"")
         XCTAssertNotNil(silentBytes.range(of: Data("moof".utf8)))
+        let largeURL = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "web-resolution-1440p", withExtension: "mp4"))
+        let large = LiveWebVideo(sourceURL: largeURL, strength: 0.8, options: Stereo3DOptions(), depthEstimator: source.depthEstimator)
+        server.shareLiveVideo(large)
+        for resolution in WebVideoResolution.allCases {
+            // Omitting the parameter also verifies the default used by older viewers.
+            let path = resolution == .p720 ? large.path : large.path + "?resolution=\(resolution.rawValue)"
+            let (data, response) = try await request(path)
+            XCTAssertEqual(response.statusCode, 200)
+            let output = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+            defer { try? FileManager.default.removeItem(at: output) }
+            try data.write(to: output)
+            let asset = AVURLAsset(url: output)
+            let tracks = try await asset.loadTracks(withMediaType: .video)
+            let track = try XCTUnwrap(tracks.first)
+            let size = try await track.load(.naturalSize)
+            XCTAssertEqual(size, CGSize(width: resolution.longEdge * 2, height: resolution.rawValue))
+            let image = try await AVAssetImageGenerator(asset: asset).image(at: .zero).image
+            XCTAssertEqual(image.width, resolution.longEdge * 2)
+            XCTAssertEqual(image.height, resolution.rawValue)
+            print("Decoded Web Share \(resolution.rawValue)p: \(image.width) x \(image.height)")
+        }
         server.resetAccessPIN()
         let (_, expired) = try await request(source.path)
         XCTAssertEqual(expired.statusCode, 302)

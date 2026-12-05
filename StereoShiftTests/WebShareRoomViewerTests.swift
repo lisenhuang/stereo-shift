@@ -203,14 +203,23 @@ final class WebShareRoomViewerTests: XCTestCase {
             mediaVideo.play=()=>{paused=false;return Promise.resolve();};
             mediaVideo.pause=()=>{paused=true;};
             presentXRMedia(mediaVideo,'video');
-            if(!session.renderState.layers || session.renderState.layers[0].layout!=='stereo-left-right' ||
-               session.renderState.layers[1]!==xrRuntime.glLayer) throw new Error('Missing stereo compositor layer or controller overlay');
+            if(xrRuntime.videoLayer || session.renderState.layers.length!==1 || session.renderState.layers[0]!==xrRuntime.glLayer)
+              throw new Error('AR gallery video and controls must share a projection');
             const controlPoint=(px,py)=>[(px/512-.5)*panel.width,toolbarCenterY()+(.5-py/160)*panelHeight];
             const seekPoint=f=>controlPoint(railStart+f*(railEnd-railStart),51);
             for(const zoom of [.55,1,2.8]) {
               xrRuntime.zoom=zoom;
+              for (const [type,element,aspect] of [
+                ['image',{naturalWidth:120,naturalHeight:160},.375],
+                ['image',{naturalWidth:4000,naturalHeight:500},4],
+                ['video',{videoWidth:5120,videoHeight:1440},16/9],
+                ['video',{videoWidth:512,videoHeight:144},16/9]]) {
+                sizeXRMedia(gl,element,type);
+                if(xrRuntime.zoom!==zoom || xrRuntime.mediaHeight!==2 || Math.abs(xrRuntime.mediaWidth-2*aspect)>.001)
+                  throw new Error('Item dimensions changed the selected display height or aspect');
+              }
               sizeXRMedia(gl,mediaVideo,'video');
-              if(toolbarCenterY()+panelHeight/2 > -xrRuntime.videoLayer.height/2-.15) throw new Error('Video controls overlap');
+              if(toolbarCenterY()+panelHeight/2 > -xrRuntime.mediaHeight*zoom/2-.15) throw new Error('Video controls overlap');
               trigger('select',0,0);
               if(paused) throw new Error('Video surface did not play');
               trigger('select',...controlPoint(54,34));
@@ -237,8 +246,8 @@ final class WebShareRoomViewerTests: XCTestCase {
             livePlayback=null;
             xrRuntime.zoom=1;
             releaseXRMedia();
-            if(!destroyed || session.renderState.layers?.length!==1 || session.renderState.layers[0]!==xrRuntime.glLayer)
-              throw new Error('Video removal lost the projection layer');
+            if(destroyed || session.renderState.layers?.length!==1 || session.renderState.layers[0]!==xrRuntime.glLayer)
+              throw new Error('AR gallery video used a separate media layer');
             for(const view of views) view.requestViewportScale=s=>{view.scale=s;};
             mediaVideo.dataset.live='true';
             presentXRMedia(mediaVideo,'video');
@@ -451,6 +460,42 @@ final class WebShareRoomViewerTests: XCTestCase {
             return displayed.naturalWidth;
             """, arguments: [:], in: nil, contentWorld: .page)
         XCTAssertEqual(result as? Int, 64)
+    }
+
+    func testViewerSelectsResolutionAndKeepsPositionOnDirectStreams() async throws {
+        let web = try await openViewer(photos: false, fixture: """
+            Object.defineProperty(window,'MediaSource',{value:undefined,configurable:true});
+            Object.defineProperty(window,'ManagedMediaSource',{value:undefined,configurable:true});
+            window.fetch=async()=>new Response(JSON.stringify({items:[1,2].map(n=>({id:String(n),type:'video',mediaPath:'/media/'+n,thumbnailPath:''})),hasMore:false}));
+            """)
+        defer { web.removeFromSuperview() }
+        let result = try await web.callAsyncJavaScript("""
+            const change = value => {videoResolution.value=value; videoResolution.dispatchEvent(new Event('change'));};
+            const item = {...state.items[0],duration:45};
+            openViewer(item);
+            if(videoResolution.value!=='original' || livePlayback) throw new Error('Saved file default');
+            const first=previewVideoElement;
+            Object.defineProperties(first,{currentTime:{value:12},duration:{value:45},readyState:{value:4}});
+            first.muted=true;
+            change('1080');
+            first.dispatchEvent(new Event('loadeddata'));
+            if(previewReady) throw new Error('Replaced video marked the new stream ready');
+            let url=new URL(previewVideoElement.src);
+            if(url.searchParams.get('resolution')!=='1080' || url.searchParams.get('start')!=='12' ||
+               !previewVideoElement.muted || previewVideoElement.autoplay) throw new Error('Gallery quality switch lost state');
+            change('1440');
+            url=new URL(previewVideoElement.src);
+            if(url.searchParams.get('resolution')!=='1440' || url.searchParams.get('start')!=='12') throw new Error('2K switch');
+            change('original');
+            if(livePlayback || new URL(previewVideoElement.src).search) throw new Error('Original file unavailable');
+            openViewer({...item,live:true,mediaPath:'/photos/media/example?layout=mono'});
+            url=new URL(previewVideoElement.src);
+            if(url.searchParams.get('resolution')!=='720' || url.searchParams.get('layout')!=='mono' || !videoResolution.options[0].hidden)
+              throw new Error('Live default or layout lost');
+            openViewer({id:'photo',type:'image',mediaPath:'/photo'});
+            return videoResolution.closest('label').hidden;
+            """, arguments: [:], in: nil, contentWorld: .page)
+        XCTAssertEqual(result as? Bool, true)
     }
 
     func testInterruptedVideoResumesFromTheCurrentPosition() async throws {

@@ -137,9 +137,25 @@ final class PhotoWebShareTests: XCTestCase {
         XCTAssertEqual(gallery["offersPhotos"] as? Bool, true)
         let entries = try XCTUnwrap(gallery["items"] as? [[String: Any]])
         let savedItem = try XCTUnwrap(entries.first { $0["id"] as? String == saved.id })
+        let largeURL = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "web-resolution-1440p", withExtension: "mp4"))
+        let galleryMovie = try await AppGalleryLibrary().saveMedia(at: largeURL, type: .video)
+        defer {
+            try? FileManager.default.removeItem(at: galleryMovie.url)
+            if let thumbnail = galleryMovie.thumbnailURL { try? FileManager.default.removeItem(at: thumbnail) }
+        }
         let galleryVideos = try await page("gallery&kind=video")
         let videos = try XCTUnwrap(galleryVideos["items"] as? [[String: Any]])
         XCTAssertTrue(videos.allSatisfy { $0["type"] as? String == "video" })
+        let savedMoviePath = try XCTUnwrap(videos.first { $0["id"] as? String == galleryMovie.id }?["mediaPath"] as? String)
+        let (originalMovie, _) = try await get(savedMoviePath)
+        XCTAssertEqual(originalMovie, try Data(contentsOf: galleryMovie.url))
+        let (limitedMovie, _) = try await get(savedMoviePath + "?resolution=720")
+        let output = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+        defer { try? FileManager.default.removeItem(at: output) }
+        try limitedMovie.write(to: output)
+        let decoded = try await AVAssetImageGenerator(asset: AVURLAsset(url: output)).image(at: .zero).image
+        XCTAssertEqual(decoded.width, 1440)
+        XCTAssertEqual(decoded.height, 810)
         let filteredGallery = try await page("gallery&kind=image")
         XCTAssertTrue((filteredGallery["items"] as? [[String: Any]])?.contains { $0["id"] as? String == saved.id } == true)
         let savedPath = try XCTUnwrap(savedItem["mediaPath"] as? String)
@@ -207,7 +223,8 @@ final class PhotoWebShareTests: XCTestCase {
         XCTAssertEqual(movieHead.mimeType, "video/mp4")
         XCTAssertNil(picked[1]["duration"])
         let fixtureDuration = try await AVURLAsset(url: url).load(.duration).seconds
-        let (fragments, videoResponse) = try await get(moviePath + "?start=" + String(max(0, fixtureDuration - 2)))
+        let (fragments, videoResponse) = try await get(moviePath + "?resolution=1080&start=" + String(max(0, fixtureDuration - 2)))
+        XCTAssertTrue(videoResponse.value(forHTTPHeaderField: "Content-Type")?.contains(WebVideoResolution.p1080.encoding.codec) == true)
         XCTAssertNotNil(videoResponse.value(forHTTPHeaderField: "X-Video-Duration"))
         XCTAssertEqual(videoResponse.statusCode, 200)
         XCTAssertFalse(FileManager.default.fileExists(atPath: oldPickerDirectory.path))

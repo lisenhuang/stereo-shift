@@ -152,11 +152,11 @@ func (g *gallery) ProxyHTTP(w connection.ResponseWriter, tr *tracing.TracedHTTPR
 			allowed = []string{"offset", "limit", "source", "kind"}
 		case p == "/api/photos-access", strings.HasPrefix(p, "/photos/thumb/"):
 		case strings.HasPrefix(p, "/media/"):
-			allowed = []string{"preview"}
+			allowed = []string{"preview", "resolution", "start"}
 		case strings.HasPrefix(p, "/photos/media/"):
-			allowed = []string{"layout", "start", "preview"}
+			allowed = []string{"layout", "start", "preview", "resolution"}
 		case strings.HasPrefix(p, "/live/"):
-			allowed = []string{"start"}
+			allowed = []string{"start", "resolution"}
 		case strings.HasPrefix(p, "/thumb/"):
 			if r.URL.Query().Get("rebuild") == "1" {
 				allowed = []string{"rebuild"}

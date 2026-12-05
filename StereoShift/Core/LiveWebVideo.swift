@@ -5,6 +5,27 @@ import CoreVideo
 import Foundation
 import VideoToolbox
 
+enum WebVideoResolution: Int, CaseIterable {
+    case p720 = 720, p1080 = 1080, p1440 = 1440
+
+    var longEdge: Int {
+        switch self {
+        case .p720: return 1280
+        case .p1080: return 1920
+        case .p1440: return 2560
+        }
+    }
+
+    // H.264 levels apply to the complete two-eye frame.
+    var encoding: (profile: String, codec: String, bitRate: Int) {
+        switch self {
+        case .p720: return (AVVideoProfileLevelH264Main41, "avc1.4d4029", 3_000_000)
+        case .p1080: return (kVTProfileLevel_H264_Main_5_0 as String, "avc1.4d4032", 7_000_000)
+        case .p1440: return (kVTProfileLevel_H264_Main_5_1 as String, "avc1.4d4033", 12_000_000)
+        }
+    }
+}
+
 /// The phone publishes a session URL, never a URL for the original 2D file.
 struct LiveWebVideo {
     let id = UUID()
@@ -34,8 +55,6 @@ struct LiveWebVideo {
 /// AVAssetWriter delivers the MP4 initialisation segment and successive media fragments
 /// in playback order. The HTTP sender acknowledges bytes after the socket accepts them.
 final class LiveWebEncoder: NSObject, AVAssetWriterDelegate {
-    // Matches AVVideoProfileLevelH264Main41 below.
-    static let videoCodec = "avc1.4d4029"
     private let pipe = AsyncThrowingStream<Data, Error>.makeStream()
     private let lock = NSLock()
     private var pendingBytes = 0
@@ -51,22 +70,22 @@ final class LiveWebEncoder: NSObject, AVAssetWriterDelegate {
         lock.withLock { pendingBytes -= count }
     }
 
-    func start(_ source: LiveWebVideo, from startSeconds: Double = 0) -> Task<Void, Never> {
-        Task.detached(priority: .userInitiated) { await self.produce(source, from: startSeconds) }
+    func start(_ source: LiveWebVideo, from startSeconds: Double = 0, resolution: WebVideoResolution = .p720) -> Task<Void, Never> {
+        Task.detached(priority: .userInitiated) { await self.produce(source, from: startSeconds, resolution: resolution) }
     }
 
-    func produce(_ source: LiveWebVideo, from startSeconds: Double) async {
+    func produce(_ source: LiveWebVideo, from startSeconds: Double, resolution: WebVideoResolution) async {
         do {
             try Task.checkCancellation()
-            try await encode(source, from: startSeconds)
+            try await encode(source, from: startSeconds, resolution: resolution)
             pipe.continuation.finish()
         } catch {
             pipe.continuation.finish(throwing: error)
         }
     }
 
-    static func eyeSize(for orientedSize: CGSize) -> CGSize {
-        VideoProcessor.processingSize(for: orientedSize, maxDimension: 1280, maxShortDimension: 720)
+    static func eyeSize(for orientedSize: CGSize, resolution: WebVideoResolution = .p720) -> CGSize {
+        VideoProcessor.processingSize(for: orientedSize, maxDimension: resolution.longEdge, maxShortDimension: resolution.rawValue)
     }
 
     static func compositionOutput(track: AVAssetTrack, duration: CMTime, frameRate: Double,
@@ -83,7 +102,7 @@ final class LiveWebEncoder: NSObject, AVAssetWriterDelegate {
         return output
     }
 
-    private func encode(_ source: LiveWebVideo, from startSeconds: Double) async throws {
+    private func encode(_ source: LiveWebVideo, from startSeconds: Double, resolution: WebVideoResolution) async throws {
         let asset = source.asset
         guard let track = try await asset.loadTracks(withMediaType: .video).first else {
             throw StereoPipelineError.noVideoTrack
@@ -94,10 +113,10 @@ final class LiveWebEncoder: NSObject, AVAssetWriterDelegate {
         guard duration.seconds.isFinite, duration.seconds > 0, bounds.width > 0, bounds.height > 0 else {
             throw StereoPipelineError.mediaDecodingFailed
         }
-        // Scale the reader's frames before depth estimation, without a separate 720p encode.
+        // Scale the reader's frames before depth estimation.
         let packed = source.layout == .sideBySide
         let eyeBounds = CGSize(width: packed ? bounds.width / 2 : bounds.width, height: bounds.height)
-        let size = Self.eyeSize(for: eyeBounds)
+        let size = Self.eyeSize(for: eyeBounds, resolution: resolution)
         let frameRate = min(fps.isFinite && fps > 0 ? Double(fps) : 24, 24)
         guard startSeconds.isFinite, startSeconds >= 0, startSeconds < duration.seconds else {
             throw StereoPipelineError.mediaDecodingFailed
@@ -129,9 +148,9 @@ final class LiveWebEncoder: NSObject, AVAssetWriterDelegate {
         let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height,
             AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: 3_000_000, AVVideoAllowFrameReorderingKey: false,
+                AVVideoAverageBitRateKey: resolution.encoding.bitRate, AVVideoAllowFrameReorderingKey: false,
                 AVVideoExpectedSourceFrameRateKey: frameRate,
-                AVVideoProfileLevelKey: AVVideoProfileLevelH264Main41,
+                AVVideoProfileLevelKey: resolution.encoding.profile,
                 AVVideoMaxKeyFrameIntervalKey: max(1, Int(frameRate.rounded())),
                 AVVideoMaxKeyFrameIntervalDurationKey: 1
             ]

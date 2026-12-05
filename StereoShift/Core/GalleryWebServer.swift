@@ -1,3 +1,4 @@
+import AVFoundation
 import Combine
 import Foundation
 import ImageIO
@@ -58,7 +59,8 @@ final class GalleryWebServer: ObservableObject {
     private var awaitingRenewal = false // Confined to queue.
     private var photoTasks: [ObjectIdentifier: (assetID: UUID, task: Task<Void, Never>)] = [:]
     private var galleryImageTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
-    private lazy var galleryPreviews = PhotoWebShare(depthEstimator: DepthEstimator(), strength: 0.8, options: Stereo3DOptions())
+    private lazy var galleryDepthEstimator = DepthEstimator()
+    private lazy var galleryPreviews = PhotoWebShare(depthEstimator: galleryDepthEstimator, strength: 0.8, options: Stereo3DOptions())
     private var livePhotoID: UUID?
     private var liveViewerCookie: String?
     private var liveConnection: NWConnection?
@@ -616,7 +618,7 @@ final class GalleryWebServer: ObservableObject {
             }
             if request.path.hasPrefix("/live/") {
                 guard let liveVideo, request.path == liveVideo.path else { return GalleryHTTPResponse(404) }
-                return GalleryHTTPResponse(liveVideo: liveVideo, startSeconds: request.playbackStart)
+                return GalleryHTTPResponse(liveVideo: liveVideo, startSeconds: request.playbackStart, resolution: request.videoResolution)
             }
             guard !liveOnly else { return GalleryHTTPResponse(404) }
             let isThumb = request.path.hasPrefix("/thumb/")
@@ -629,6 +631,11 @@ final class GalleryWebServer: ObservableObject {
                     let bytes = offset == 0 && length == jpeg.count ? jpeg : jpeg.subdata(in: Int(offset)..<Int(offset + length))
                     return GalleryResponseBody(bytes)
                 }
+            }
+            if item.type == .video, request.queryItems["resolution"] != nil {
+                let video = LiveWebVideo(asset: AVURLAsset(url: item.url), layout: .sideBySide,
+                                         strength: 0, options: Stereo3DOptions(), depthEstimator: galleryDepthEstimator)
+                return GalleryHTTPResponse(liveVideo: video, startSeconds: request.playbackStart, resolution: request.videoResolution)
             }
             if item.type == .image,
                let source = CGImageSourceCreateWithURL(item.url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
@@ -879,7 +886,8 @@ final class GalleryWebServer: ObservableObject {
                           photos.sharedItem(selection.id) != nil else { connection.cancel(); return }
                     if let video = resolved.liveVideo {
                         self.photoTasks.removeValue(forKey: key)
-                        self.sendLiveVideo(video, headOnly: false, on: connection, viewerCookie: viewerCookie, photoID: selection.id, startSeconds: selection.request.playbackStart)
+                        self.sendLiveVideo(video, headOnly: false, on: connection, viewerCookie: viewerCookie, photoID: selection.id,
+                                           startSeconds: selection.request.playbackStart, resolution: selection.request.videoResolution)
                     } else {
                         if self.liveConnection === connection {
                             // Video preparation failed. Release the encoder slot while returning the error.
@@ -895,7 +903,7 @@ final class GalleryWebServer: ObservableObject {
             return
         }
         if let video = response.liveVideo {
-            sendLiveVideo(video, headOnly: headOnly, on: connection, viewerCookie: viewerCookie, startSeconds: response.startSeconds)
+            sendLiveVideo(video, headOnly: headOnly, on: connection, viewerCookie: viewerCookie, startSeconds: response.startSeconds, resolution: response.resolution)
             return
         }
         var headers = response.headers
@@ -933,7 +941,8 @@ final class GalleryWebServer: ObservableObject {
         return true
     }
 
-    private func sendLiveVideo(_ video: LiveWebVideo, headOnly: Bool, on connection: NWConnection, viewerCookie: String?, photoID: UUID? = nil, startSeconds: Double = 0) {
+    private func sendLiveVideo(_ video: LiveWebVideo, headOnly: Bool, on connection: NWConnection, viewerCookie: String?, photoID: UUID? = nil,
+                               startSeconds: Double, resolution: WebVideoResolution) {
         if !headOnly, !claimLivePlayback(on: connection, viewerCookie: viewerCookie, photoID: photoID) { return }
         func headers(contentType: String, duration: Double? = nil) -> Data {
             let timeline = duration.map { "X-Video-Duration: \($0)\r\n" } ?? ""
@@ -961,12 +970,12 @@ final class GalleryWebServer: ObservableObject {
                     return
                 }
                 let audio = try await video.asset.loadTracks(withMediaType: .audio).first
-                let codecs = audio == nil ? LiveWebEncoder.videoCodec : LiveWebEncoder.videoCodec + ",mp4a.40.2"
+                let codecs = resolution.encoding.codec + (audio == nil ? "" : ",mp4a.40.2")
                 try await Self.write(headers(contentType: "video/mp4; codecs=\"\(codecs)\"", duration: duration), on: connection)
                 try Task.checkCancellation()
                 let encoder = LiveWebEncoder()
                 try await withThrowingTaskGroup(of: Void.self) { group in
-                    group.addTask { await encoder.produce(video, from: startSeconds) }
+                    group.addTask { await encoder.produce(video, from: startSeconds, resolution: resolution) }
                     defer { group.cancelAll() }
                     for try await fragment in encoder.fragments {
                         try Task.checkCancellation()
@@ -2283,6 +2292,14 @@ final class GalleryWebServer: ObservableObject {
       <div class="viewer-head">
         <div id="viewerTitle" class="viewer-title"></div>
         <div class="viewer-actions">
+          <label class="theme-picker" id="videoResolutionLabel" hidden>Max resolution per eye
+            <select id="videoResolution">
+              <option value="original">Original</option>
+              <option value="720">720p</option>
+              <option value="1080">1080p</option>
+              <option value="1440">2K (1440p)</option>
+            </select>
+          </label>
           \(showPhotos ? """
           <label class="theme-picker">Input layout
             <select id="inputLayout">
@@ -2392,6 +2409,14 @@ final class GalleryWebServer: ObservableObject {
       }
     });
 
+    function savedViewerZoom() {
+      try {
+        const value = parseFloat(sessionStorage.getItem('stereoshift_viewer_zoom'));
+        if (Number.isFinite(value)) return clamp(value, .55, 2.8);
+      } catch (_) {}
+      return 1;
+    }
+
     const xrRuntime = {
       session: null,
       mode: null,
@@ -2424,7 +2449,7 @@ final class GalleryWebServer: ObservableObject {
       presentedFrames: null,
       sourceType: null,
       planeDistance: 3.0,
-      zoom: 1.0,
+      zoom: savedViewerZoom(),
       leftLatch: 0,
       hoverMask: 0,
       mediaWidth: 3.6, mediaHeight: 2,
@@ -3098,9 +3123,9 @@ final class GalleryWebServer: ObservableObject {
     // The transparent WebGL layer above it contains the toolbar and controller rays.
     function attachXRVideoLayer(video, width, height) {
       const xr = xrRuntime;
-      // Keep live Photos playback on the same decoded-frame path across headsets.
-      // A native media quad owns its own presentation cadence and does not run our texture updates.
-      if (video.dataset.live === 'true' || !xr.projectionBinding || !window.XRMediaBinding || !window.XRRigidTransform) return false;
+      // In AR draw the movie and its controls in the same projection, so the
+      // headset cannot independently size the movie underneath the toolbar.
+      if (xr.mode === 'immersive-ar' || video.dataset.live === 'true' || !xr.projectionBinding || !window.XRMediaBinding || !window.XRRigidTransform) return false;
       let layer;
       try {
         layer = new XRMediaBinding(xr.session).createQuadLayer(video, { space: xr.refSpace,
@@ -3199,7 +3224,7 @@ final class GalleryWebServer: ObservableObject {
       if (xr.sourceType === 'video') uploadDecodedVideo(gl, mediaElement, now);
       // The browser maps each viewport to the same on-page canvas rectangle.
       const aspect = canvas.clientWidth / Math.max(1, canvas.clientHeight);
-      const scale = Math.min(2 / xr.mediaHeight, 2 * aspect / xr.mediaWidth);
+      const scale = 2 * xr.zoom / xr.mediaHeight;
       const fit = mat4Scale(scale / aspect, scale, 1);
       for (const view of [left, right]) {
         const vp = glLayer.getViewport(view);
@@ -3270,9 +3295,7 @@ final class GalleryWebServer: ObservableObject {
 
       const model = mat4Multiply(mat4Translation(0, 0, -xrRuntime.planeDistance), mat4Scale(xrRuntime.zoom, xrRuntime.zoom, 1));
       const toolbarModel = mat4Translation(0, toolbarCenterY(), -xrRuntime.planeDistance);
-      // The live stream is at most 720p per eye. Rendering a full headset buffer for
-      // both eyes can cost several times as many pixels as the decoded frame.
-      const liveVideo = xrRuntime.sourceType === 'video' && xrRuntime.mediaElement?.dataset.live === 'true';
+      const liveVideo = xrRuntime.sourceType === 'video' && useReducedViewport(xrRuntime.mediaElement);
       for (const view of pose.views) {
         view.requestViewportScale?.(Math.min(view.recommendedViewportScale || 1, liveVideo && xrRuntime.projectionBinding ? .75 : 1));
         let viewport;
@@ -3327,22 +3350,25 @@ final class GalleryWebServer: ObservableObject {
 
     function sizeXRMedia(gl, element, type) {
       const aspect = mediaEyeAspect({ type, element });
-      const height = Math.min(2.0, 3.6 / aspect);
+      const height = xrRuntime.mediaHeight;
       const width = height * aspect;
       gl.bindBuffer(gl.ARRAY_BUFFER, xrRuntime.positionBuffer);
       gl.bufferData(gl.ARRAY_BUFFER, quadPositions(width / 2, height / 2), gl.DYNAMIC_DRAW);
       xrRuntime.mediaWidth = width;
-      xrRuntime.mediaHeight = height;
       if (xrRuntime.videoLayer) {
         xrRuntime.videoLayer.width = width * xrRuntime.zoom;
         xrRuntime.videoLayer.height = height * xrRuntime.zoom;
       }
     }
 
+    function useReducedViewport(element) {
+      return element?.dataset.live === 'true' && Number(element.dataset.resolution || 720) <= 720;
+    }
+
     function presentXRMedia(element, type) {
       const gl = xrRuntime.gl;
       if (!gl) return;
-      const liveVideo = type === 'video' && element.dataset.live === 'true';
+      const liveVideo = type === 'video' && useReducedViewport(element);
       if (!xrRuntime.inline && !xrRuntime.projectionBinding && xrRuntime.baseScale !== (liveVideo ? .75 : 1)) {
         Object.assign(xrRuntime, createXRDisplay(xrRuntime.session, gl, false, liveVideo));
       }
@@ -3530,8 +3556,8 @@ final class GalleryWebServer: ObservableObject {
           observer.observe(canvas);
           session.addEventListener('end', () => observer.disconnect(), {once: true});
         }
-        const display = createXRDisplay(session, gl, requestLayers, !inline && item.live);
-        Object.assign(xrRuntime, setupXRRenderer(gl), display, {session, canvas, gl, refSpace, mode, zoom: 1, leftLatch: 0});
+        const display = createXRDisplay(session, gl, requestLayers, !inline && useReducedViewport(previewVideoElement));
+        Object.assign(xrRuntime, setupXRRenderer(gl), display, {session, canvas, gl, refSpace, mode, leftLatch: 0});
         if (!inline) {
           session.addEventListener('selectstart', beginXRSeek);
           session.addEventListener('select', selectXRControl);
@@ -3613,7 +3639,6 @@ final class GalleryWebServer: ObservableObject {
       xrRuntime.mediaElement = null;
       xrRuntime.sourceType = null;
       xrRuntime.planeDistance = 3.0;
-      xrRuntime.zoom = 1.0;
       xrRuntime.rightStickSeekLatch = 0;
       xrRuntime.rightStickButtonPressed = false;
       xrRuntime.lastXRFrameTimeSec = 0;
@@ -3842,7 +3867,7 @@ final class GalleryWebServer: ObservableObject {
       }
     }
 
-    function startLiveStream(video, item, onError) {
+    function startLiveStream(video, item, onError, resolution = '720', startAt = 0) {
       const Source = window.MediaSource || window.ManagedMediaSource;
       const media = Source ? new Source() : null;
       const objectURL = media ? URL.createObjectURL(media) : null;
@@ -3853,14 +3878,16 @@ final class GalleryWebServer: ObservableObject {
       let buffer = null;
       let reading = false;
       let controller = null;
-      let pending = 0;
+      let pending = startAt;
       let seekTimer;
+      let restoringTime = null;
       let retries = 0;
       let lastRetryPosition = -Infinity;
 
       function streamURL(start) {
         const url = new URL(item.mediaPath, location.href);
         url.searchParams.set('start', String(start));
+        url.searchParams.set('resolution', resolution);
         return url.href;
       }
 
@@ -3959,6 +3986,11 @@ final class GalleryWebServer: ObservableObject {
 
       function onSeeking() {
         clearTimeout(seekTimer);
+        if (restoringTime !== null) {
+          const restored = Math.abs(video.currentTime - restoringTime) < .05;
+          restoringTime = null;
+          if (restored) return;
+        }
         if (direct || closed || contains(video.currentTime)) return;
         seekTimer = setTimeout(() => {
           if (closed || contains(video.currentTime)) return;
@@ -3971,12 +4003,20 @@ final class GalleryWebServer: ObservableObject {
       video.addEventListener('seeking', onSeeking);
       video.disableRemotePlayback = true;
       if (media) {
+        if (startAt > 0) {
+          video.addEventListener('loadedmetadata', () => {
+            if (!closed && !direct) {
+              restoringTime = startAt;
+              video.currentTime = startAt;
+            }
+          }, {once: true});
+        }
         media.addEventListener('sourceopen', pump, { once: true });
         video.src = objectURL;
       } else {
-        useDirectStream(0, video.autoplay);
+        useDirectStream(startAt, video.autoplay);
         if (!duration) {
-          fetch(item.mediaPath, { method: 'HEAD', cache: 'no-store' }).then(response => {
+          fetch(streamURL(0), { method: 'HEAD', cache: 'no-store' }).then(response => {
             if (!closed) {
               duration = Number(response.headers.get('X-Video-Duration')) || 0;
               updateVideoTimeLabel(video);
@@ -3987,7 +4027,7 @@ final class GalleryWebServer: ObservableObject {
       return {
         video,
         get duration() { return duration; },
-        get position() { return (direct ? base : 0) + (video.currentTime || 0); },
+        get position() { return direct ? base + (video.currentTime || 0) : (video.readyState === 0 ? startAt : video.currentTime || 0); },
         seek(seconds, play = !video.paused) {
           const target = clamp(seconds, 0, Math.max(0, duration - 0.05));
           if (direct && !contains(target - base)) useDirectStream(target, play);
@@ -4008,12 +4048,26 @@ final class GalleryWebServer: ObservableObject {
       };
     }
 
+    const videoResolution = document.getElementById('videoResolution');
+    let preferredResolution = null;
+    videoResolution.addEventListener('change', () => {
+      const video = previewVideoElement;
+      if (!video || state.activeItem?.type !== 'video') return;
+      preferredResolution = videoResolution.value === 'original' ? null : videoResolution.value;
+      const {position, duration} = playbackTimeline(video);
+      openViewer(state.activeItem, state.activeItem.layout, {
+        position: Number.isFinite(duration) ? clamp(position, 0, Math.max(0, duration - .05)) : position,
+        play: video.readyState === 0 ? video.autoplay : !video.paused,
+        muted: video.muted, volume: video.volume, rate: video.playbackRate
+      });
+    });
+
     const inputLayout = document.getElementById('inputLayout');
     inputLayout?.addEventListener('change', () => {
       if (state.activeItem) openViewer(state.activeItem, inputLayout.value);
     });
 
-    function openViewer(item, layout = item.layout || 'auto') {
+    function openViewer(item, layout = item.layout || 'auto', resume = null) {
       releasePreview();
       xrRuntime.mediaElement = null;
       xrRuntime.sourceType = null;
@@ -4035,15 +4089,30 @@ final class GalleryWebServer: ObservableObject {
       viewerBody.innerHTML = '';
       previewVideoElement = null;
 
+      videoResolution.closest('label').hidden = item.type !== 'video';
       if (item.type === 'video') {
+        videoResolution.options[0].hidden = Boolean(item.live);
+        const resolution = preferredResolution || (item.live ? '720' : 'original');
+        videoResolution.value = resolution;
+        const streamed = resolution !== 'original';
+        const startAt = resume?.position || 0;
         const video = document.createElement('video');
-        if (!item.live) video.src = item.mediaPath;
+        if (resume) {
+          video.muted = resume.muted;
+          video.volume = resume.volume;
+          video.defaultPlaybackRate = video.playbackRate = resume.rate;
+        }
+        if (!streamed) {
+          if (startAt > 0) video.addEventListener('loadedmetadata', () => { video.currentTime = startAt; }, {once: true});
+          video.src = item.mediaPath;
+        }
         video.controls = true;
-        video.autoplay = Boolean(item.live || xrRuntime.session);
-        video.loop = !item.live;
+        video.autoplay = resume?.play ?? Boolean(item.live || xrRuntime.session);
+        video.loop = !streamed;
         video.preload = 'auto';
-        if (item.live) {
+        if (streamed) {
           video.dataset.live = 'true';
+          video.dataset.resolution = resolution;
           viewerTitle.textContent = 'Preparing live 3D…';
           const showStreamError = error => {
             if (previewVideoElement !== video) return;
@@ -4058,7 +4127,10 @@ final class GalleryWebServer: ObservableObject {
             }
           };
           video.addEventListener('error', showStreamError, { once: true });
-          livePlayback = startLiveStream(video, item, showStreamError);
+          livePlayback = startLiveStream(video, item, showStreamError, resolution, startAt);
+          if (!item.live) video.addEventListener('ended', () => {
+            if (livePlayback?.video === video) livePlayback.seek(0, true);
+          });
         }
         video.playsInline = true;
         video.addEventListener('resize', () => {
@@ -4106,7 +4178,7 @@ final class GalleryWebServer: ObservableObject {
       }
 
       function ready(element) {
-        if (state.activeItem !== item) return;
+        if (state.activeItem !== item || !viewerBody.contains(element)) return;
         previewReady = true;
         windowButton.disabled = arButton.disabled = vrButton.disabled = false;
         viewerTitle.textContent = item.id;
@@ -4190,7 +4262,11 @@ final class GalleryWebServer: ObservableObject {
       }
     }
 
-    window.addEventListener('pagehide', () => { endViewerXR(); releasePreview(); });
+    window.addEventListener('pagehide', () => {
+      try { sessionStorage.setItem('stereoshift_viewer_zoom', String(xrRuntime.zoom)); } catch (_) {}
+      endViewerXR();
+      releasePreview();
+    });
 
     function closeViewer() {
       endViewerXR();
@@ -4297,6 +4373,9 @@ final class GalleryWebServer: ObservableObject {
 
 struct GalleryHTTPRequest {
     var playbackStart: Double { queryItems["start"].map { Double($0) ?? .nan } ?? 0 }
+    var videoResolution: WebVideoResolution {
+        queryItems["resolution"].flatMap(Int.init).flatMap(WebVideoResolution.init(rawValue:)) ?? .p720
+    }
 
     let isHTTP11: Bool
     let method: String

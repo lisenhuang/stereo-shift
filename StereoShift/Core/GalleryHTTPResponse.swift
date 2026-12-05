@@ -53,6 +53,7 @@ struct GalleryHTTPResponse {
     private(set) var galleryImage: (url: URL, request: GalleryHTTPRequest, packedPreviewLimit: Int?)?
     private(set) var photoRequest: PhotoWebRequest?
     private(set) var startSeconds: Double = 0
+    private(set) var resolution: WebVideoResolution = .p720
     private(set) var liveVideo: LiveWebVideo?
     private(set) var omitContentLength = false
     let status: Int
@@ -83,9 +84,10 @@ struct GalleryHTTPResponse {
         self.photoRequest = photoRequest
     }
 
-    init(liveVideo: LiveWebVideo, startSeconds: Double = 0) {
+    init(liveVideo: LiveWebVideo, startSeconds: Double = 0, resolution: WebVideoResolution = .p720) {
         self.init(200, "", headers: ["Content-Type": "video/mp4", "Accept-Ranges": "none"])
         self.startSeconds = startSeconds
+        self.resolution = resolution
         self.liveVideo = liveVideo
     }
 
