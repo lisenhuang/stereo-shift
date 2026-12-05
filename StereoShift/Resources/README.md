@@ -1,17 +1,7 @@
-# Model Resource Placement
+# Depth models
 
-Place the Depth Anything Core ML package in this folder using this name:
+The app target includes the checked-in DepthAnythingV2SmallF16.mlpackage for live playback and Web Share. Run `./scripts/download_depth_anything_v2.sh` from the repository root to restore that resource if needed.
 
-- `DepthAnythingV2SmallF16.mlpackage`
+The **Bundle Depth Anything 3** build phase fetches the pinned 668 MB DA3 Mono Large Core ML package once, verifies all three file hashes, and compiles it into the app for photo and video exports. The download cache is under `$BUILD_DIR/StereoShiftDepthModels`. To pre-populate a build machine, run `scripts/bundle_depth_anything_v3.sh --fetch-only <cache-directory>` with that same directory.
 
-At runtime, `DepthEstimator` will load either:
-
-- `DepthAnythingV2SmallF16.mlmodelc` (compiled model), or
-- `DepthAnythingV2SmallF16.mlpackage` (compiled on first launch)
-
-Use the helper script at `/Users/easonsmith/Desktop/practice/StereoShift/StereoShift/scripts/download_depth_anything_v2.sh`.
-Examples:
-
-- F16: `./scripts/download_depth_anything_v2.sh`
-
-If automatic download fails, place a compatible `.mlpackage` here manually.
+2D exports use a 504 × 504 RGB input, preserve the source aspect ratio, and convert the model’s relative distance to 16-bit inverse depth before stereo rendering. Video exports run V3 on each frame and use the renderer’s per-video depth statistics. Spatial inputs already contain two views.

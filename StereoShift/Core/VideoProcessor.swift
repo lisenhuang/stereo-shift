@@ -22,7 +22,7 @@ final class VideoProcessor {
     func processVideo(
         inputURL: URL,
         strength: Float,
-        options: Stereo3DOptions = Stereo3DOptions(),
+        options: Stereo3DOptions = Stereo3DOptions().forQualityExport,
         maxDurationSeconds: Double? = nil,
         progress: @escaping @Sendable (VideoProcessingProgress) -> Void
     ) async throws -> URL {

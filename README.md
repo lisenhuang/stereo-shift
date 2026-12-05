@@ -456,7 +456,7 @@ upscaled on the CPU.
 | Layer | Technology |
 |:--|:--|
 | 🖼 UI | Swift + SwiftUI (iOS 17+) |
-| 🧠 Depth AI | Core ML — `Depth Anything V2 Small F16` |
+| 🧠 Depth AI | Depth Anything 3 Mono Large for 2D photo and video exports. Depth Anything V2 Small F16 for live previews and Web Share. |
 | 🎮 Rendering | Metal compute shaders — Apple's direct pipe to the GPU, so all 12 million pixels move at once instead of one after another |
 | 🎞 Media I/O | AVFoundation reader / writer |
 
@@ -479,10 +479,8 @@ StereoShift/
 ## 🚀 Getting started
 
 ```bash
-# 1 · Fetch the depth model
-./scripts/download_depth_anything_v2.sh
-
-# 2 · Open the project
+# The first build downloads and verifies the V3 export model (668 MB).
+# Both models are available offline in the installed app.
 open StereoShift.xcodeproj
 ```
 

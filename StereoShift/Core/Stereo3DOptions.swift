@@ -2,11 +2,14 @@ import Foundation
 
 enum DepthModel: String, CaseIterable, Sendable {
     case depthAnythingV2SmallF16 = "DepthAnythingV2SmallF16"
+    case depthAnythingV3Mono = "DepthAnythingV3Mono"
 
     var displayName: String {
         switch self {
         case .depthAnythingV2SmallF16:
             return "Depth Anything v2 Small F16"
+        case .depthAnythingV3Mono:
+            return "Depth Anything 3 Mono Large"
         }
     }
 
@@ -18,6 +21,8 @@ enum DepthModel: String, CaseIterable, Sendable {
                 "DepthAnythingV2SmallFP16",
                 "coreml-depth-anything-v2-small"
             ]
+        case .depthAnythingV3Mono:
+            return [rawValue]
         }
     }
 
@@ -110,8 +115,7 @@ struct Stereo3DOptions: Hashable, Sendable {
     // Keep using server-like generation (simple min/max depth normalize + integer pixel shifts).
     var generationMethod: StereoGenerationMethod = .serverLike
     var depthModel: DepthModel = .depthAnythingV2SmallF16
-    // Always keep Ultra Fast as the user-facing default. The renderer can still auto-enable
-    // additional edge processing internally at high strength.
+    // Live playback uses the smaller model and faster rendering profile.
     var renderProfile: StereoRenderProfile = .ultraFast
     var depthQuality: DepthQuality = .quality
     var renderEngine: StereoRenderEngine = .metal
@@ -121,4 +125,14 @@ struct Stereo3DOptions: Hashable, Sendable {
     var videoDepthCadence: VideoDepthCadence = .everyFrame
     // 0 disables smoothing. 0.25-0.5 can reduce flicker but may lag on fast motion.
     var videoDepthSmoothing: Float = 0
+
+    var forQualityExport: Self {
+        var options = self
+        options.depthModel = .depthAnythingV3Mono
+        options.depthQuality = .quality
+        options.renderEngine = .metal
+        options.renderProfile = .quality
+        options.videoDepthCadence = .everyFrame
+        return options
+    }
 }

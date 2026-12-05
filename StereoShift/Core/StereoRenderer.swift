@@ -155,7 +155,7 @@ final class StereoRenderer {
     }
 
     func makeSBS(from image: CGImage, strength: Float) async throws -> CGImage {
-        let options = Stereo3DOptions()
+        let options = Stereo3DOptions().forQualityExport
         let output = try await makeSBS(from: image, strength: strength, options: options)
         return output
     }
@@ -549,7 +549,8 @@ final class StereoRenderer {
             highTarget: total / 2
         )
 
-        guard highBin > lowBin else { return fallback }
+        // A constant map has zero usable depth range (common for a blank frame or sky).
+        // Preserve that range so the renderer fades the stereo shift to zero.
         let scale = Float(binCount - 1)
         return (
             lo: Float(lowBin) / scale,

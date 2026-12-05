@@ -107,12 +107,14 @@ actor DepthEstimator {
             try model.prediction(from: provider)
         }.value
 
-        var rawDepth = try depthOutput(from: prediction)
-        rawDepth = try invertDepthIfNeeded(rawDepth, model: depthModel)
-        // Hand the renderer a self-owned copy: Core ML output buffers are reused
-        // between predictions and are not guaranteed to be Metal-cache friendly.
-        rawDepth = try copyPixelBuffer(rawDepth)
-        return (rawDepth, prepared.metadata)
+        if depthModel == .depthAnythingV3Mono {
+            guard let depth = prediction.featureValue(for: "depth")?.multiArrayValue else {
+                throw StereoPipelineError.modelOutputNotFound
+            }
+            return (try MonoDepthMap.inverseDepth(from: depth, content: prepared.metadata.contentRect), prepared.metadata)
+        }
+        // Core ML may reuse V2's image output between predictions.
+        return (try copyPixelBuffer(depthOutput(from: prediction)), prepared.metadata)
     }
 
     private func copyPixelBuffer(_ source: CVPixelBuffer) throws -> CVPixelBuffer {
@@ -144,12 +146,6 @@ actor DepthEstimator {
             )
         }
         return copy
-    }
-
-    private func invertDepthIfNeeded(_ depth: CVPixelBuffer, model: DepthModel) throws -> CVPixelBuffer {
-        // Only Depth Anything v2 Small F16 is packaged. Keep hook for future model variants.
-        _ = model
-        return depth
     }
 
     private func loadModel(_ depthModel: DepthModel) throws -> MLModel {
@@ -441,7 +437,15 @@ actor DepthEstimator {
 
         let modelSizes: (model: IntSize, scaled: IntSize)
         if let fixedInput = modelInputSize(for: model) {
-            modelSizes = Self.computeFixedModelSizing(width: sourceWidth, height: sourceHeight, target: fixedInput)
+            if depthModel == .depthAnythingV3Mono {
+                // Fit the full frame inside the square input without distorting people or cropping edges.
+                let scale = min(Double(fixedInput.width) / Double(sourceWidth), Double(fixedInput.height) / Double(sourceHeight))
+                let scaled = IntSize(width: max(1, Int((Double(sourceWidth) * scale).rounded())),
+                                     height: max(1, Int((Double(sourceHeight) * scale).rounded())))
+                modelSizes = (fixedInput, scaled)
+            } else {
+                modelSizes = Self.computeFixedModelSizing(width: sourceWidth, height: sourceHeight, target: fixedInput)
+            }
         } else {
             modelSizes = Self.computeModelSizing(
                 width: sourceWidth,
@@ -465,7 +469,9 @@ actor DepthEstimator {
         let offsetX = CGFloat(modelSizes.model.width - modelSizes.scaled.width) * 0.5
         let offsetY = CGFloat(modelSizes.model.height - modelSizes.scaled.height) * 0.5
         let translated = scaled.transformed(by: CGAffineTransform(translationX: offsetX, y: offsetY))
-        let rendered = translated.cropped(to: CGRect(x: 0, y: 0, width: modelSizes.model.width, height: modelSizes.model.height))
+        // Extend edge colours into V3's unused margins. Only the content rect reaches the renderer.
+        let padded = depthModel == .depthAnythingV3Mono ? translated.clampedToExtent() : translated
+        let rendered = padded.cropped(to: CGRect(x: 0, y: 0, width: modelSizes.model.width, height: modelSizes.model.height))
 
         ciContext.render(
             rendered,

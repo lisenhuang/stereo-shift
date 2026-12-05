@@ -70,13 +70,13 @@ struct VideoFlowView: View {
                 .disabled(!canGenerate)
                 .fullScreenCover(isPresented: $showLivePreview) {
                     LiveVideoPreviewView(url: sourceVideoURL, spatial: inputMode == .spatial,
-                                         processor: pipeline.videoProcessor, strength: strength, options: videoOptions)
+                                         processor: pipeline.videoProcessor, strength: strength, options: liveVideoOptions)
                 }
                 if inputMode == .regular2D {
                     Button {
                         guard subscriptionManager.canUseWebShare == true else { onRequireSubscription(); return }
                         onShareLiveVideo(LiveWebVideo(sourceURL: sourceVideoURL, strength: strength,
-                                                      options: videoOptions, depthEstimator: pipeline.depthEstimator))
+                                                      options: liveVideoOptions, depthEstimator: pipeline.depthEstimator))
                     } label: {
                         Label("Share Live 3D Video", systemImage: "visionpro")
                             .frame(maxWidth: .infinity)
@@ -445,7 +445,7 @@ struct VideoFlowView: View {
         }
     }
 
-    private var videoOptions: Stereo3DOptions {
+    private var liveVideoOptions: Stereo3DOptions {
         var options = stereo3DOptions
         options.depthModel = .depthAnythingV2SmallF16
         options.renderEngine = .metal
@@ -462,7 +462,7 @@ struct VideoFlowView: View {
 
         let processor = pipeline.videoProcessor
         let appliedStrength = strength
-        let appliedOptions = videoOptions
+        let appliedOptions = stereo3DOptions.forQualityExport
         let usingSpatialMode = inputMode == .spatial
         // Enforce access here too, even if a previous paid session left the switch off.
         let shouldLimitDuration = !subscriptionManager.canAccessVideo || limitToFirstTenSeconds

@@ -385,10 +385,7 @@ struct PhotoFlowView: View {
         let renderer = pipeline.stereoRenderer
         let depthEstimator = pipeline.depthEstimator
         let appliedStrength = strength
-        var appliedOptions = stereo3DOptions
-        appliedOptions.depthModel = .depthAnythingV2SmallF16
-        appliedOptions.renderEngine = .metal
-        appliedOptions.renderProfile = .ultraFast
+        let appliedOptions = stereo3DOptions.forQualityExport
 
         generateTask = Task.detached(priority: .userInitiated) { [appliedOptions] in
             do {
