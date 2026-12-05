@@ -19,7 +19,7 @@ final class GalleryWebServer: ObservableObject {
     var supportsPhotoSharing: Bool { queue.sync { galleryPhotos != nil } }
     @Published private(set) var isSharingPhotos = false
     @Published private(set) var sharedPhotoIDs: [String]?
-    private(set) var pickerLifetime = UUID()
+    @Published private(set) var pickerLifetime = UUID()
     private(set) var pickedPhotoItems: [WebSharePickedItem] = []
     private let photoPreferences: UserDefaults
     private static let sharedPhotoIDsKey = "webShareSelectedPhotoIdentifiers"
@@ -56,7 +56,7 @@ final class GalleryWebServer: ObservableObject {
     private var photoObserver: PhotoWebLibraryObserver?
     private var hasWebShareAccess = false
     private var awaitingRenewal = false // Confined to queue.
-    private var photoTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+    private var photoTasks: [ObjectIdentifier: (assetID: UUID, task: Task<Void, Never>)] = [:]
     private var galleryImageTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     private lazy var galleryPreviews = PhotoWebShare(depthEstimator: DepthEstimator(), strength: 0.8, options: Stereo3DOptions())
     private var livePhotoID: UUID?
@@ -82,7 +82,9 @@ final class GalleryWebServer: ObservableObject {
     private static let maxFailedAuthAttempts = 10
 
     init(runTunnel: @escaping GalleryQuickTunnel.Runner = GalleryQuickTunnel.run, localAddress: @escaping () -> String? = GalleryWebServer.localShareIPv4Address, photoPreferences: UserDefaults = .standard) {
-        _ = WebSharePickedFile.directory // Remove picker files left by an interrupted app session.
+        // Earlier builds kept session copies here. Remove leftovers from interrupted sessions.
+        let oldPickerDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("WebSharePicker", isDirectory: true)
+        try? FileManager.default.removeItem(at: oldPickerDirectory)
         self.photoPreferences = photoPreferences
         self.sharedPhotoIDs = photoPreferences.stringArray(forKey: Self.sharedPhotoIDsKey)
         self.runTunnel = runTunnel
@@ -235,7 +237,15 @@ final class GalleryWebServer: ObservableObject {
                 for connection in connections.values { connection.cancel() }
             }
         }
-        if allowed == false && isRunning { stop() }
+        if allowed == false {
+            if isRunning {
+                stop()
+            } else {
+                // Settings can hold a picker selection before the gallery server starts.
+                pickerLifetime = UUID()
+                setSharedPhotoIDs(sharedPhotoIDs)
+            }
+        }
     }
 
     func refreshPhotoAccess() {
@@ -243,9 +253,8 @@ final class GalleryWebServer: ObservableObject {
         if photoObserver == nil, PhotoWebShare.permitsBrowsing(PHPhotoLibrary.authorizationStatus(for: .readWrite)) {
             let observer = PhotoWebLibraryObserver { [weak self] in
                 self?.queue.async { [weak self] in
-                    if PHPhotoLibrary.authorizationStatus(for: .readWrite) == .limited {
-                        self?.photoScopeVersion = UUID()
-                    }
+                    // Hiding an ordinary asset also changes the share under full library access.
+                    self?.photoScopeVersion = UUID()
                     self?.checkPhotoRequests()
                 }
             }
@@ -257,16 +266,19 @@ final class GalleryWebServer: ObservableObject {
 
     private func checkPhotoRequests() {
         guard let photos else { return }
-        if !photos.isAvailable { cancelPhotoRequests() }
+        for (key, request) in photoTasks where photos.sharedItem(request.assetID) == nil {
+            cancelPhotoRequest(key)
+        }
         if let id = livePhotoID, photos.sharedItem(id) == nil { cancelLivePlayback() }
     }
 
     private func cancelPhotoRequests() {
-        for (key, task) in photoTasks {
-            task.cancel()
-            connections[key]?.cancel()
-        }
-        photoTasks.removeAll()
+        for key in photoTasks.keys { cancelPhotoRequest(key) }
+    }
+
+    private func cancelPhotoRequest(_ key: ObjectIdentifier) {
+        photoTasks.removeValue(forKey: key)?.task.cancel()
+        connections.removeValue(forKey: key)?.cancel()
     }
 
     func removeLiveVideo() {
@@ -285,7 +297,7 @@ final class GalleryWebServer: ObservableObject {
         livePhotoID = nil
         liveViewerCookie = nil
         if let liveConnection {
-            photoTasks.removeValue(forKey: ObjectIdentifier(liveConnection))?.cancel()
+            photoTasks.removeValue(forKey: ObjectIdentifier(liveConnection))?.task.cancel()
             liveConnection.cancel()
         }
         liveConnection = nil
@@ -513,7 +525,7 @@ final class GalleryWebServer: ObservableObject {
             case .failed, .cancelled:
                 if let active = self?.liveConnection, ObjectIdentifier(active) == key { self?.cancelLivePlayback() }
                 self?.galleryImageTasks.removeValue(forKey: key)?.cancel()
-                self?.photoTasks.removeValue(forKey: key)?.cancel()
+                self?.photoTasks.removeValue(forKey: key)?.task.cancel()
                 self?.connections.removeValue(forKey: key)
                 self?.tunnelConnections.remove(key)
             default: break
@@ -584,7 +596,7 @@ final class GalleryWebServer: ObservableObject {
             let html = Self.galleryHTML(offersPhotos: photos != nil, showPhotos: photos != nil && request.queryItems["source"] == "photos", liveOnly: liveOnly)
             return GalleryHTTPResponse(200, html, headers: ["Content-Type": "text/html; charset=utf-8"])
         case "/api/photos-access":
-            guard photos != nil else { return GalleryHTTPResponse(404) }
+            guard photos != nil else { return GalleryHTTPResponse(204) }
             return GalleryHTTPResponse(200, photoAccessVersion())
         case "/api/items":
             return itemsJSON(request)
@@ -839,7 +851,7 @@ final class GalleryWebServer: ObservableObject {
             // must not replace the newer video when its asset eventually arrives.
             if !selection.thumbnail && selection.item.mediaType == .video,
                !claimLivePlayback(on: connection, viewerCookie: viewerCookie, photoID: selection.id) { return }
-            photoTasks[key] = Task.detached(priority: .userInitiated) { [weak self] in
+            let task = Task.detached(priority: .userInitiated) { [weak self] in
                 let resolved: GalleryHTTPResponse
                 do {
                     let query = selection.request.queryItems
@@ -862,14 +874,24 @@ final class GalleryWebServer: ObservableObject {
                 }
                 guard let self, !Task.isCancelled else { return }
                 self.queue.async {
-                    guard self.photoTasks.removeValue(forKey: key) != nil, self.connections[key] != nil,
+                    guard self.photoTasks[key] != nil, self.connections[key] != nil,
                           self.servingID != nil, self.photos === photos, self.isAuthorized(request: selection.request),
                           photos.sharedItem(selection.id) != nil else { connection.cancel(); return }
                     if let video = resolved.liveVideo {
+                        self.photoTasks.removeValue(forKey: key)
                         self.sendLiveVideo(video, headOnly: false, on: connection, viewerCookie: viewerCookie, photoID: selection.id, startSeconds: selection.request.playbackStart)
-                    } else { self.send(resolved, headOnly: false, on: connection, nextRequest: nextRequest) }
+                    } else {
+                        if self.liveConnection === connection {
+                            // Video preparation failed. Release the encoder slot while returning the error.
+                            self.liveConnection = nil
+                            self.liveViewerCookie = nil
+                            self.livePhotoID = nil
+                        }
+                        self.send(resolved, headOnly: false, on: connection, nextRequest: nextRequest)
+                    }
                 }
             }
+            photoTasks[key] = (selection.id, task)
             return
         }
         if let video = response.liveVideo {
@@ -877,13 +899,15 @@ final class GalleryWebServer: ObservableObject {
             return
         }
         var headers = response.headers
-        if !response.omitContentLength { headers["Content-Length"] = String(response.length) }
+        if !response.omitContentLength && response.status != 204 { headers["Content-Length"] = String(response.length) }
         headers["Connection"] = nextRequest == nil ? "close" : "keep-alive"
         let lines = headers.map { "\($0.key): \($0.value)" }.joined(separator: "\r\n")
         let head = "HTTP/1.1 \(response.status) \(HTTPURLResponse.localizedString(forStatusCode: response.status))\r\n\(lines)\r\n\r\n"
         func sendNext(_ error: NWError?) {
             guard error == nil, connections[ObjectIdentifier(connection)] != nil else { connection.cancel(); return }
             if headOnly || response.body.remaining == 0 {
+                // Keep a Photos transfer cancellable through its final write, before reusing the connection.
+                photoTasks.removeValue(forKey: ObjectIdentifier(connection))
                 if let nextRequest { nextRequest(); return }
                 connection.send(content: nil, contentContext: .finalMessage, isComplete: true,
                                 completion: .contentProcessed { _ in connection.cancel() })
@@ -1753,12 +1777,12 @@ final class GalleryWebServer: ObservableObject {
         let title = liveOnly ? "StereoShift Live 3D" : showPhotos ? "iPhone Photos" : "StereoShift In-App Gallery"
         let subtitle = liveOnly ? "Watch the selected video as your iPhone converts it to 3D." : showPhotos
             ? "Open a photo or video to preview it in 3D." : "Browse your converted photos and videos."
-        let navigation = offersPhotos ? """
-        <nav class="sources" aria-label="Media source">
+        let navigation = liveOnly ? "" : """
+        <nav class="sources" aria-label="Media source" \(offersPhotos ? "" : "hidden")>
           <a href="/" \(showPhotos ? "" : "aria-current=\"page\"")>In-App Gallery</a>
           <a href="/?source=photos" \(showPhotos ? "aria-current=\"page\"" : "")>iPhone Photos</a>
         </nav>
-        """ : ""
+        """
         return """
 <!doctype html>
 <html lang="en">
@@ -2072,7 +2096,7 @@ final class GalleryWebServer: ObservableObject {
     }
 
     .media-filter { margin: 12px 0; width: fit-content; }
-    .media-filter[hidden], .step[hidden] { display: none; }
+    .sources[hidden], .media-filter[hidden], .step[hidden] { display: none; }
     .view-modes { display: inline-flex; flex-wrap: wrap; padding: 2px; border: 1px solid var(--viewer-divider); border-radius: 12px; }
     .view-modes button { padding: 7px 10px; background: transparent; }
     .view-modes [aria-pressed="true"] { background: var(--btn-outline-bg); box-shadow: inset 0 0 0 1px var(--viewer-divider); }
@@ -2317,6 +2341,7 @@ final class GalleryWebServer: ObservableObject {
     };
 
     const source = '\(showPhotos ? "photos" : "gallery")';
+    const sourceNav = document.querySelector('nav.sources');
     const liveButton = document.getElementById('liveButton');
     liveButton.onclick = () => openViewer({ id: 'Live 3D Video', type: 'video', mediaPath: state.livePath, live: true });
     const grid = document.getElementById('grid');
@@ -3647,10 +3672,7 @@ final class GalleryWebServer: ObservableObject {
 
         const payload = await response.json();
         if (request.signal.aborted) return;
-        if (typeof payload.offersPhotos === 'boolean' && payload.offersPhotos !== Boolean(document.querySelector('nav.sources'))) {
-          location.reload();
-          return;
-        }
+        if (sourceNav && typeof payload.offersPhotos === 'boolean') sourceNav.hidden = !payload.offersPhotos;
         state.photoAccessVersion = payload.photoAccessVersion;
         state.livePath = payload.liveVideoPath;
         state.liveOnly = payload.liveOnly;
@@ -4222,16 +4244,24 @@ final class GalleryWebServer: ObservableObject {
 
     let checkingPhotoAccess = false;
     async function refreshPhotoAccess() {
-      if (source !== 'photos' || document.hidden || !state.photoAccessVersion || activeListRequest || checkingPhotoAccess) return;
+      if (document.hidden || activeListRequest || checkingPhotoAccess) return;
+      if (source === 'photos' && !state.photoAccessVersion) return;
       checkingPhotoAccess = true;
       try {
-        const response = await fetch('/api/photos-access', { cache: 'no-store' });
-        if (response.redirected || response.status === 404) { location.replace('/'); return; }
-        if (response.ok && (await response.text()) !== state.photoAccessVersion) {
+        const response = await fetch('/api/photos-access', { method: source === 'photos' ? 'GET' : 'HEAD', cache: 'no-store' });
+        if (response.redirected) { location.replace('/'); return; }
+        if (!response.ok) return;
+        const sharingPhotos = response.status !== 204;
+        if (source === 'gallery') {
+          sourceNav.hidden = !sharingPhotos;
+          return;
+        }
+        if (!sharingPhotos) { location.replace('/'); return; }
+        if ((await response.text()) !== state.photoAccessVersion) {
           const item = state.activeItem;
           const listedCount = state.items.length;
           if (item?.mediaPath.startsWith('/photos/media/')) {
-            // Limited Photos access can change when an unrelated asset is edited.
+            // A library change may affect an unrelated asset.
             // Check the open item itself before interrupting its image or video.
             let access;
             try { access = await fetch(item.mediaPath, { method: 'HEAD', cache: 'no-store' }); }
@@ -4253,7 +4283,7 @@ final class GalleryWebServer: ObservableObject {
       } catch (_) { /* Retry when the phone is reachable again. */ }
       finally { checkingPhotoAccess = false; }
     }
-    if (source === 'photos') {
+    if (sourceNav) {
       setInterval(refreshPhotoAccess, 3000);
       document.addEventListener('visibilitychange', refreshPhotoAccess);
     }

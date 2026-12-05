@@ -334,7 +334,7 @@
 "Full library access" = "पूरी लाइब्रेरी का ऐक्सेस";
 "Library access is unavailable. You can still choose individual items." = "लाइब्रेरी का ऐक्सेस उपलब्ध नहीं है। आप अब भी अलग-अलग आइटम चुन सकते हैं।";
 "Add to Web Share" = "वेब शेयर में जोड़ें";
-"Allow Photos access to browse iPhone Photos on the shared webpage." = "शेयर किए गए वेबपेज पर iPhone की तस्वीरें देखने के लिए फ़ोटो का ऐक्सेस दें।";
+"You can choose individual photos and videos without granting library access." = "आप फ़ोटो लाइब्रेरी का ऐक्सेस दिए बिना अलग-अलग फ़ोटो और वीडियो चुन सकते हैं।";
 "Share iPhone Photos for this session" = "इस सत्र के लिए iPhone की तस्वीरें शेयर करें";
 "Manage Shared Photos" = "शेयर की गई फ़ोटो प्रबंधित करें";
 "All allowed photos and videos" = "अनुमति वाली सभी फ़ोटो और वीडियो";

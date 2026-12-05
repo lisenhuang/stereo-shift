@@ -370,6 +370,36 @@ final class WebShareRoomViewerTests: XCTestCase {
         XCTAssertEqual(checked as? Bool, true)
     }
 
+    func testGalleryReflectsPhotosOptInWithoutInterruptingTheViewer() async throws {
+        let web = try await openViewer(photos: false, fixture: """
+            const canvas = document.createElement('canvas');
+            const image = canvas.toDataURL();
+            const items = [1,2].map(n => ({id:String(n), type:'image', mediaPath:image, thumbnailPath:image}));
+            window.offersPhotos = false;
+            const fetchImage = window.fetch.bind(window);
+            window.fetch = async (path, options) => {
+              if (path.startsWith('data:')) return fetchImage(path, options);
+              if (path === '/api/photos-access') return new Response(null, {status: offersPhotos ? 200 : 204});
+              return new Response(JSON.stringify({items, hasMore:false, offersPhotos}));
+            };
+            """)
+        defer { web.removeFromSuperview() }
+        let checked = try await web.callAsyncJavaScript("""
+            if (!sourceNav.hidden || getComputedStyle(sourceNav).display !== 'none') return false;
+            grid.firstElementChild.click();
+            for (let n=0; n<100 && !previewReady; n++) await new Promise(resolve => setTimeout(resolve,30));
+            const image = viewerBody.querySelector('img');
+            if (!previewReady || !image) return false;
+            window.offersPhotos = true;
+            await refreshPhotoAccess();
+            if (sourceNav.hidden || getComputedStyle(sourceNav).display === 'none') return false;
+            window.offersPhotos = false;
+            await refreshPhotoAccess();
+            return sourceNav.hidden && state.activeItem?.id === '1' && viewerBody.querySelector('img') === image;
+            """, arguments: [:], in: nil, contentWorld: .page)
+        XCTAssertEqual(checked as? Bool, true)
+    }
+
     func testSystemPhotoRetriesBusyRequestsAndRecoversAfterManualRetry() async throws {
         let fixture = """
         const canvas = document.createElement('canvas'); canvas.width=64; canvas.height=32;

@@ -18,7 +18,7 @@ struct WebSharePhotoAccessView: View {
                 .disabled(!webServer.isSharingPhotos && !PhotoWebShare.permitsBrowsing(permission) && webServer.pickedPhotoItems.isEmpty)
             }
             if !PhotoWebShare.permitsBrowsing(permission) && webServer.pickedPhotoItems.isEmpty {
-                Text("Allow Photos access to browse iPhone Photos on the shared webpage.")
+                Text("You can choose individual photos and videos without granting library access.")
             } else if !webServer.isSharingPhotos {
                 Text("Anyone with the link and PIN can view the converted items in your StereoShift gallery.")
             } else if webServer.sharedPhotoIDs != nil {
@@ -51,9 +51,7 @@ private struct WebSharePhotoSettings: View {
     @State private var selectedOnly: Bool
     @State private var picks: [PhotosPickerItem]
     @State private var requesting = false
-    @State private var prepared: PreparedWebPhotoSelection?
     @State private var preparationError: String?
-    @State private var retry = 0
     @State private var selectionLifetime: UUID
 
     init(server: GalleryWebServer, permission: Binding<PHAuthorizationStatus>) {
@@ -84,9 +82,6 @@ private struct WebSharePhotoSettings: View {
                         Text("Selected items: \(picks.count)")
                         if let preparationError {
                             Text(preparationError).foregroundStyle(.red)
-                            Button("Retry") { retry += 1 }
-                        } else if prepared?.picks != picks {
-                            ProgressView()
                         }
                     }
                 } header: {
@@ -120,18 +115,7 @@ private struct WebSharePhotoSettings: View {
                     }
                 }
             }
-            .task(id: PreparationKey(picks: picks, selectedOnly: selectedOnly, retry: retry)) {
-                prepared = nil
-                preparationError = nil
-                guard selectedOnly else { return }
-                do {
-                    let selection = try await PreparedWebPhotoSelection(picks: picks, existing: server.pickedPhotoItems)
-                    try Task.checkCancellation()
-                    prepared = selection
-                } catch {
-                    if !Task.isCancelled { preparationError = error.localizedDescription }
-                }
-            }
+            .onChange(of: picks) { _, _ in preparationError = nil }
             .onChange(of: server.pickerLifetime) { _, lifetime in
                 if lifetime != selectionLifetime { dismiss() }
             }
@@ -142,61 +126,58 @@ private struct WebSharePhotoSettings: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") {
                         guard server.pickerLifetime == selectionLifetime else { dismiss(); return }
-                        if selectedOnly {
-                            guard let prepared, prepared.picks == picks else { return }
-                            server.setSharedPhotoIDs(prepared.libraryIDs, picked: prepared.items)
-                        } else {
-                            server.setSharedPhotoIDs(nil)
+                        do {
+                            try applySelection()
+                            dismiss()
+                        } catch {
+                            preparationError = error.localizedDescription
                         }
-                        dismiss()
                     }
-                    .disabled(selectedOnly && prepared?.picks != picks)
                 }
             }
+        }
+    }
+
+    private func applySelection() throws {
+        if selectedOnly {
+            let selection = try PreparedWebPhotoSelection(picks: picks, existing: server.pickedPhotoItems)
+            server.setSharedPhotoIDs(selection.libraryIDs, picked: selection.items)
+        } else {
+            server.setSharedPhotoIDs(nil)
         }
     }
 
     // Apply a narrower selection before iOS restores access to an already-shared library.
     private func saveRestrictionBeforeGrantingAccess() {
         if server.pickerLifetime == selectionLifetime && server.isSharingPhotos && selectedOnly && !PhotoWebShare.permitsBrowsing(permission) {
-            let selection = prepared?.picks == picks ? prepared : nil
-            server.setSharedPhotoIDs(selection?.libraryIDs ?? [], picked: selection?.items ?? [])
+            do { try applySelection() }
+            catch { server.setSharedPhotoIDs([]) }
         }
     }
 }
 
-private struct PreparationKey: Equatable {
-    let picks: [PhotosPickerItem]
-    let selectedOnly: Bool
-    let retry: Int
-}
-
 struct PreparedWebPhotoSelection {
-    let picks: [PhotosPickerItem]
     let libraryIDs: [String]
     let items: [WebSharePickedItem]
 
     init(picks: [PhotosPickerItem], existing: [WebSharePickedItem],
-         importFile: (PhotosPickerItem) async throws -> WebSharePickedFile? = {
-             try await $0.loadTransferable(type: WebSharePickedFile.self)
-         }) async throws {
+         makeItem: (PhotosPickerItem) throws -> WebSharePickedItem = WebSharePickedItem.init(pickerItem:)) throws {
         let visible = PhotoWebShare.visibleIdentifiers(picks.compactMap(\.itemIdentifier))
         var libraryIDs: [String] = []
         var items: [WebSharePickedItem] = []
         for pick in picks {
             try Task.checkCancellation()
-            if let id = pick.itemIdentifier, visible.contains(id) {
-                libraryIDs.append(id)
-            } else if let retained = existing.first(where: { $0.pickerItem == pick }) {
+            // Keep an existing session-only selection temporary if library access changes.
+            if let retained = existing.first(where: { item in
+                item.pickerItem == pick || (pick.itemIdentifier != nil && item.pickerItem.itemIdentifier == pick.itemIdentifier)
+            }) {
                 items.append(retained)
+            } else if let id = pick.itemIdentifier, visible.contains(id) {
+                libraryIDs.append(id)
             } else {
-                guard let file = try await importFile(pick) else {
-                    throw StereoPipelineError.photoPickerDataUnavailable
-                }
-                items.append(try await WebSharePickedItem(pickerItem: pick, file: file))
+                items.append(try makeItem(pick))
             }
         }
-        self.picks = picks
         self.libraryIDs = libraryIDs
         self.items = items
     }

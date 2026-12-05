@@ -73,7 +73,7 @@ final class PhotoWebShare {
 
     func page(offset: Int, limit: Int, kind: GalleryMediaType? = nil) -> (items: [GalleryPayloadItem], hasMore: Bool) {
         guard isAvailable else { return ([], false) }
-        let picked = selectedIDs == nil ? [] : pickedItems.filter { kind == nil || $0.file.kind == kind }
+        let picked = selectedIDs == nil ? [] : pickedItems.filter { kind == nil || $0.kind == kind }
         let options = fetchOptions
         if let kind {
             let type: PHAssetMediaType = kind == .video ? .video : .image
@@ -94,10 +94,10 @@ final class PhotoWebShare {
         let items = (offset..<end).compactMap { index -> GalleryPayloadItem? in
             if index < picked.count {
                 let item = picked[index]
-                let video = item.file.kind == .video
-                return GalleryPayloadItem(id: "\(video ? "Video" : "Photo") \(index + 1)", type: item.file.kind.rawValue,
+                let video = item.kind == .video
+                return GalleryPayloadItem(id: "\(video ? "Video" : "Photo") \(index + 1)", type: item.kind.rawValue,
                     createdAt: "", mediaPath: "/photos/media/\(item.id.uuidString)", thumbnailPath: "/photos/thumb/\(item.id.uuidString)",
-                    live: video, duration: item.duration)
+                    live: video)
             }
             guard let asset = assets?.object(at: index - picked.count) else { return nil }
             let local = asset.localIdentifier
@@ -133,18 +133,22 @@ final class PhotoWebShare {
         case .library(let asset):
             return try await response(for: asset, thumbnail: thumbnail, input: input, compact: compact)
         case .picked(let item):
-            let file = item.file
+            let media = try await item.loadMedia()
+            try Task.checkCancellation()
             let image: CGImage
-            if thumbnail {
-                image = try await item.thumbnail()
-            } else if file.kind == .video {
-                let asset = AVURLAsset(url: file.url)
-                let layout = try await WebStereoMedia.videoLayout(asset, filename: file.originalName, spatial: false, input: input)
-                return GalleryHTTPResponse(liveVideo: LiveWebVideo(asset: asset, layout: layout,
-                    strength: strength, options: options, depthEstimator: depthEstimator, pickedFile: file))
+            if item.kind == .video {
+                let video = WebSharePickedVideo(media: media)
+                if thumbnail {
+                    image = try await video.thumbnail()
+                } else {
+                    let layout = try await WebStereoMedia.videoLayout(video.asset, filename: media.filename, spatial: false, input: input)
+                    return GalleryHTTPResponse(liveVideo: LiveWebVideo(asset: video.asset, layout: layout,
+                        strength: strength, options: options, depthEstimator: depthEstimator, pickedVideo: video))
+                }
+            } else if thumbnail {
+                image = try media.imageThumbnail()
             } else {
-                let data = try Data(contentsOf: file.url, options: .mappedIfSafe)
-                image = try await previewImage(data: data, filename: file.originalName, spatial: false, input: input,
+                image = try await previewImage(data: media.data, filename: media.filename, spatial: false, input: input,
                                                eyeLimit: compact ? Self.compactEyeLimit : Self.previewEyeLimit)
             }
             try Task.checkCancellation()
