@@ -31,12 +31,19 @@ final class LiveVideoPreviewUITests: XCTestCase {
         attachment.name = "SBS Preview"
         attachment.lifetime = .keepAlways
         add(attachment)
+        app.buttons["Mute"].tap()
+        XCTAssertTrue(app.buttons["Unmute"].exists)
         app.buttons["Pause"].tap()
         XCTAssertTrue(app.buttons["Play"].exists)
         app.buttons["Unmute"].tap()
         XCTAssertTrue(app.buttons["Mute"].exists)
+        app.buttons["Mute"].tap()
         app.buttons["Close"].tap()
         XCTAssertTrue(preview.waitForExistence(timeout: 5))
+        preview.tap()
+        XCTAssertTrue(app.buttons["Pause"].waitForExistence(timeout: 35))
+        XCTAssertTrue(app.buttons["Mute"].exists)
+        app.buttons["Close"].tap()
         XCTAssertTrue(app.buttons["Generate"].exists)
         XCTAssertFalse(app.buttons["Save to Photos"].exists)
     }

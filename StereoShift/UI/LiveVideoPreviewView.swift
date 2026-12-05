@@ -63,10 +63,12 @@ struct LiveVideoPreviewView: View {
 
                     Text(Duration.seconds(scrubPosition ?? preview.position).formatted(.time(pattern: .minuteSecond)))
                         .font(.caption.monospacedDigit())
-                    Button(action: preview.toggleSound) {
-                        Image(systemName: preview.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill").frame(width: 38, height: 44)
+                    if preview.hasAudio {
+                        Button(action: preview.toggleSound) {
+                            Image(systemName: preview.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill").frame(width: 38, height: 44)
+                        }
+                        .accessibilityLabel(preview.isMuted ? Text("Unmute") : Text("Mute"))
                     }
-                    .accessibilityLabel(preview.isMuted ? Text("Unmute") : Text("Mute"))
                 }
                 .disabled(preview.image == nil)
                 .padding(.horizontal)

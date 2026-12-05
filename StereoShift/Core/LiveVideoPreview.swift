@@ -32,10 +32,11 @@ final class LiveVideoPreview: ObservableObject {
     @Published private(set) var position = 0.0
     @Published private(set) var duration = 0.0
     @Published private(set) var isPlaying = false
-    @Published private(set) var isMuted = true
+    @Published private(set) var isMuted = false
+    @Published private(set) var hasAudio = false
     @Published private(set) var errorMessage: String?
 
-    private let player = AVPlayer()
+    private let player: AVPlayer
     private let renderer = PreviewFrameRenderer()
     private var revision = 0
     private var seeking = false
@@ -43,8 +44,13 @@ final class LiveVideoPreview: ObservableObject {
     private var stillGenerator: AVAssetImageGenerator?
     private var wantsPlayback = true
 
+    init(player: AVPlayer = AVPlayer()) {
+        self.player = player
+    }
+
     func run(url: URL, spatial: Bool, processor: VideoProcessor, strength: Float, options: Stereo3DOptions) async {
         image = nil
+        hasAudio = false
         errorMessage = nil
         position = 0
         duration = 0
@@ -58,11 +64,13 @@ final class LiveVideoPreview: ObservableObject {
 
         do {
             let asset = AVURLAsset(url: url)
-            guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw StereoPipelineError.noVideoTrack }
+            let tracks = try await asset.load(.tracks)
+            guard let track = tracks.first(where: { $0.mediaType == .video }) else { throw StereoPipelineError.noVideoTrack }
             let length = try await asset.load(.duration)
             guard length.seconds.isFinite, length.seconds > 0 else { throw StereoPipelineError.mediaDecodingFailed }
             let (size, transform, fps) = try await track.load(.naturalSize, .preferredTransform, .nominalFrameRate)
             try Task.checkCancellation()
+            hasAudio = tracks.contains { $0.mediaType == .audio }
             duration = length.seconds
             let item = AVPlayerItem(asset: asset)
             let nextFrame = try configureOutput(for: item, track: track, spatial: spatial, duration: length,
@@ -110,10 +118,10 @@ final class LiveVideoPreview: ObservableObject {
                 }
                 if needsFrame || isPlaying {
                     let sample: (PreviewInput, CMTime)?
-                    if needsFrame, let target = pausedSeekTarget, let generator = stillGenerator {
-                        // A paused AVPlayer may never deliver seek completion or a new output frame.
-                        // Decode the requested still with the same oriented, scaled composition.
-                        let still = try await generator.image(at: target)
+                    if needsFrame, let generator = stillGenerator, image == nil || pausedSeekTarget != nil {
+                        // The player is paused at startup and during scrubbing. Its video output
+                        // may have no frame until playback starts, so decode the still directly.
+                        let still = try await generator.image(at: pausedSeekTarget ?? .zero)
                         guard seenRevision == revision else { continue }
                         sample = (.video(try PixelBufferUtilities.makePixelBuffer(from: still.image)), still.actualTime)
                     } else {

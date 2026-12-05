@@ -31,8 +31,8 @@ struct Stereo3DApp: App {
 #if os(iOS) && !targetEnvironment(macCatalyst)
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay])
-            try session.setActive(true)
+            // AVPlayer activates the session when playback starts.
+            try session.setCategory(.playback, mode: .moviePlayback)
         } catch {
 #if DEBUG
             print("Failed to configure AVAudioSession for playback: \(error)")

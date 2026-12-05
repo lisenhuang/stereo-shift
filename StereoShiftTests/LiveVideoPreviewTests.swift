@@ -7,7 +7,8 @@ final class LiveVideoPreviewTests: XCTestCase {
     @MainActor
     func testFreePlaybackOfPortraitVideoBeyondTenSeconds() async throws {
         let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "live-preview-portrait", withExtension: "mp4"))
-        let preview = LiveVideoPreview()
+        let player = AVPlayer()
+        let preview = LiveVideoPreview(player: player)
         let processor = StereoPipeline().videoProcessor
         var options = Stereo3DOptions()
         options.focusDotsEnabled = true
@@ -22,9 +23,16 @@ final class LiveVideoPreviewTests: XCTestCase {
         XCTAssertEqual(first.width, 192)
         XCTAssertEqual(first.height, StereoFocusDots.outputHeight(width: 192, height: 144, enabled: true))
         XCTAssertEqual(preview.duration, 14, accuracy: 0.15)
-        XCTAssertTrue(preview.isMuted)
-        preview.toggleSound()
+        XCTAssertTrue(preview.hasAudio)
         XCTAssertFalse(preview.isMuted)
+        XCTAssertFalse(player.isMuted)
+        XCTAssertGreaterThan(player.volume, 0)
+        XCTAssertEqual(AVAudioSession.sharedInstance().category, .playback)
+        XCTAssertEqual(AVAudioSession.sharedInstance().mode, .moviePlayback)
+        XCTAssertTrue(player.currentItem?.tracks.contains { $0.isEnabled && $0.assetTrack?.mediaType == .audio } == true)
+        preview.toggleSound()
+        XCTAssertTrue(preview.isMuted)
+        XCTAssertTrue(player.isMuted)
 
         try await waitFor(preview) { preview.position > 0 && preview.image !== first }
         preview.pause()
@@ -44,10 +52,28 @@ final class LiveVideoPreviewTests: XCTestCase {
         let loopPosition = preview.position
         try await Task.sleep(for: .milliseconds(350))
         XCTAssertEqual(preview.position, loopPosition)
+        XCTAssertTrue(preview.isMuted)
+        XCTAssertTrue(player.isMuted)
+        preview.toggleSound()
         XCTAssertFalse(preview.isMuted)
+        XCTAssertFalse(player.isMuted)
         task.cancel()
         await task.value
         XCTAssertFalse(preview.isPlaying)
+    }
+
+    @MainActor
+    func testSilentVideoPlaysWithoutOfferingSound() async throws {
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "live-preview-sbs", withExtension: "mp4"))
+        let preview = LiveVideoPreview()
+        let task = Task {
+            await preview.run(url: url, spatial: false, processor: StereoPipeline().videoProcessor, strength: 1, options: Stereo3DOptions())
+        }
+        defer { task.cancel() }
+        try await waitFor(preview) { preview.position > 0 || preview.errorMessage != nil }
+        XCTAssertNil(preview.errorMessage)
+        XCTAssertNotNil(preview.image)
+        XCTAssertFalse(preview.hasAudio)
     }
 
     @MainActor
